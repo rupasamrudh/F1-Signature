@@ -66,7 +66,7 @@ namespace F1Sim.Simulation
         /// Updates PowertrainState in place.
         public static (float wheelTorque, float rpm, int gear) Step(
             CarParams p, PowertrainState s, float throttle, float vx, float dt,
-            float fzRL, float fzRR)
+            float fzRL, float fzRR, float omegaRL = -1f, float omegaRR = -1f)
         {
             float tireRadius = p.tireRadius;
 
@@ -85,8 +85,10 @@ namespace F1Sim.Simulation
             }
 
             float gr = GearRatio(p, s.Gear) * p.finalDrive;
-            // Estimate engine RPM from wheel speed
-            float wheelOmegaAvg = MathF.Max(vx / tireRadius, 0f);
+            // Estimate engine RPM from physical wheel speed when available, else road speed
+            float wheelOmegaAvg = (omegaRL >= 0f && omegaRR >= 0f)
+                ? MathF.Max((omegaRL + omegaRR) * 0.5f, 0f)
+                : MathF.Max(vx / tireRadius, 0f);
             float engineOmegaEst = wheelOmegaAvg * gr;
             float rpmEst = engineOmegaEst * 60f / (2f * MathF.PI);
 

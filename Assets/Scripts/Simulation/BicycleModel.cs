@@ -23,7 +23,8 @@ namespace F1Sim.Simulation
         public float trackWidthR        = 1.55f;  // m rear track
         public float rollStiffnessFront = 0.55f;  // fraction of roll stiffness at front axle
         public float ackermannFrac      = 0.5f;   // 0 = parallel, 1 = full Ackermann
-        public float minWheelLoad       = 150f;   // N minimum per-wheel load
+        public float minWheelLoad       = 0f;     // N minimum per-wheel load (0 allows physical wheel unloading)
+        public bool  enableABS          = true;   // ABS enabled by default; false permits mechanical wheel lockup
 
         // ── Speed-dependent mechanical steering response ───────────────────
         // Separates mechanical rack response from tyre grip limits.
@@ -108,8 +109,8 @@ namespace F1Sim.Simulation
         // ── Aero M2: Corner / Straight modes ──────────────────────────────
         public float aeroCornerClA   = 4.0f;    // high downforce (corner)
         public float aeroCornerCdA   = 1.15f;
-        public float aeroStraightClA = 2.3f;    // low drag (straight)
-        public float aeroStraightCdA = 0.72f;
+        public float aeroStraightClA = 1.55f;   // low drag (straight mode, front 1.35 + rear 0.20)
+        public float aeroStraightCdA = 0.58f;   // 50% drag reduction for high straight-line speed boost
         public float aeroBlendTime   = 0.15f;   // s to fully switch modes
 
         // ── Tire (Pacejka lateral, per wheel) ─────────────────────────────
@@ -180,7 +181,7 @@ namespace F1Sim.Simulation
         }
 
         float Mu(float fz) =>
-            MathF.Max(0.6f, P.mu0 * (1f - P.loadSens * (fz - P.fz0) / P.fz0));
+            fz <= 0f ? 0f : MathF.Max(0.6f, P.mu0 * (1f - P.loadSens * (fz - P.fz0) / P.fz0));
 
         float Pacejka(float x, float d)
         {

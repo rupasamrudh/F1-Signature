@@ -26,18 +26,68 @@ namespace F1Sim.Simulation
             float rawRL = rearShare  * 0.5f;
             float rawRR = rearShare  * 0.5f;
 
-            // ABS limits per wheel
-            float limFL = p.absFrac     * muFL * fzFL;
-            float limFR = p.absFrac     * muFR * fzFR;
-            float limRL = p.rearAbsFrac * muRL * fzRL;
-            float limRR = p.rearAbsFrac * muRR * fzRR;
+            // ABS limits per wheel (non-negative load clamp ensures unloaded wheel produces 0 brake force)
+            float limFL = p.absFrac     * muFL * MathF.Max(0f, fzFL);
+            float limFR = p.absFrac     * muFR * MathF.Max(0f, fzFR);
+            float limRL = p.rearAbsFrac * muRL * MathF.Max(0f, fzRL);
+            float limRR = p.rearAbsFrac * muRR * MathF.Max(0f, fzRR);
 
-            float fxFL = MathF.Min(rawFL, limFL);
-            float fxFR = MathF.Min(rawFR, limFR);
-            float fxRL = MathF.Min(rawRL, limRL);
-            float fxRR = MathF.Min(rawRR, limRR);
+            float fxFL = Math.Clamp(rawFL, 0f, limFL);
+            float fxFR = Math.Clamp(rawFR, 0f, limFR);
+            float fxRL = Math.Clamp(rawRL, 0f, limRL);
+            float fxRR = Math.Clamp(rawRR, 0f, limRR);
 
             return (fxFL, fxFR, fxRL, fxRR);
+        }
+
+        /// Compute per-wheel mechanical brake torque demand (N*m, positive retarding magnitude).
+        public static (float tbFL, float tbFR, float tbRL, float tbRR) ComputeBrakeTorques(
+            CarParams p,
+            float brake,
+            float cornerFactor,
+            float rTire,
+            float[] kappa,
+            float[] fz,
+            float[] mu)
+        {
+            float brakeTotalN = brake * p.totalBrakeForceN * Math.Clamp(cornerFactor, 0f, 1f);
+            float frontShareN = brakeTotalN * p.brakeBiasFront;
+            float rearShareN  = brakeTotalN * (1f - p.brakeBiasFront);
+
+            // Caliper torque demand per wheel
+            float rawFL = frontShareN * 0.5f * rTire;
+            float rawFR = frontShareN * 0.5f * rTire;
+            float rawRL = rearShareN  * 0.5f * rTire;
+            float rawRR = rearShareN  * 0.5f * rTire;
+
+            if (!p.enableABS)
+            {
+                return (rawFL, rawFR, rawRL, rawRR);
+            }
+
+            // ABS active: modulate brake torque based on actual wheel slip and peak grip capacity
+            float ModulateABS(float rawTorque, float slip, float load, float friction, float absCapFrac)
+            {
+                if (load <= 0.001f) return 0f; // Unloaded wheel generates 0 brake reaction
+                float maxGripTorque = absCapFrac * friction * load * rTire;
+                float torque = MathF.Min(rawTorque, maxGripTorque);
+
+                // If wheel slip exceeds optimal braking peak (-0.14), modulate torque down
+                if (slip < -0.14f)
+                {
+                    float excessSlip = -slip - 0.14f;
+                    float slipCut = Math.Clamp(1.0f - excessSlip * 4.0f, 0.20f, 1.0f);
+                    torque *= slipCut;
+                }
+                return torque;
+            }
+
+            float tbFL = ModulateABS(rawFL, kappa[0], fz[0], mu[0], p.absFrac);
+            float tbFR = ModulateABS(rawFR, kappa[1], fz[1], mu[1], p.absFrac);
+            float tbRL = ModulateABS(rawRL, kappa[2], fz[2], mu[2], p.rearAbsFrac);
+            float tbRR = ModulateABS(rawRR, kappa[3], fz[3], mu[3], p.rearAbsFrac);
+
+            return (tbFL, tbFR, tbRL, tbRR);
         }
     }
 }

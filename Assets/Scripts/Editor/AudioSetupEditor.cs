@@ -87,10 +87,11 @@ namespace F1Sim.EditorTools
             AudioMixerGroup engineGroup = engineGroups.Length > 0 ? engineGroups[0] : masterGroup;
             AudioMixerGroup sfxGroup = sfxGroups.Length > 0 ? sfxGroups[0] : masterGroup;
 
-            // 2. Load Audio Clips (The 3 Canonical Ferrari SF-26 Sounds)
+            // 2. Load Audio Clips (The 3 Canonical Ferrari SF-26 Sounds + Tyres)
             AudioClip sf26StandingStartClip = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Audio/SF26_Standing_Start.wav");
             AudioClip sf26UpClip            = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Audio/SF26_Gear_Upshift.wav");
             AudioClip sf26DownClip          = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Audio/SF26_Gear_Downshift.wav");
+            AudioClip tyreScreechClip       = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Audio/Tyre_Screech.mp3");
 
             // 3. Open Scene
             var currentScene = EditorSceneManager.GetActiveScene();
@@ -120,11 +121,11 @@ namespace F1Sim.EditorTools
             RemoveChildIfPresent(carObj, "Engine_SF26_Idle");
             RemoveChildIfPresent(carObj, "Engine_SF26_StandingRev");
             RemoveChildIfPresent(carObj, "Crash");
-            RemoveChildIfPresent(carObj, "TyreScreech");
 
-            // 5. Ensure Child AudioSources (Engine_SF26 for continuous loop, GearShift for shift transients)
+            // 5. Ensure Child AudioSources (Engine_SF26 for continuous loop, GearShift for shift transients, TyreScreech for scrub loop)
             AudioSource srcEngine = GetOrCreateChildSource(carObj, "Engine_SF26", engineGroup, true);
             AudioSource srcShift  = GetOrCreateChildSource(carObj, "GearShift",   sfxGroup,    false);
+            AudioSource srcTyre   = GetOrCreateChildSource(carObj, "TyreScreech", sfxGroup,    true);
 
             // 6. Bind SerializedProperties
             SerializedObject so = new SerializedObject(audioMgr);
@@ -139,9 +140,11 @@ namespace F1Sim.EditorTools
             SetProp(so, "sf26StandingStartClip", sf26StandingStartClip);
             SetProp(so, "sf26GearUpshiftClip", sf26UpClip);
             SetProp(so, "sf26GearDownshiftClip", sf26DownClip);
+            SetProp(so, "tyreScreechClip", tyreScreechClip);
 
             SetProp(so, "engineSource", srcEngine);
             SetProp(so, "gearShiftSource", srcShift);
+            SetProp(so, "tyreScreechSource", srcTyre);
 
             so.ApplyModifiedProperties();
 

@@ -25,6 +25,7 @@ namespace F1Sim.Simulation
         public float ackermannFrac      = 0.5f;   // 0 = parallel, 1 = full Ackermann
         public float minWheelLoad       = 0f;     // N minimum per-wheel load (0 allows physical wheel unloading)
         public bool  enableABS          = true;   // ABS enabled by default; false permits mechanical wheel lockup
+        public bool  enableAutoReverse  = true;   // Automatic reverse engagement on standstill brake hold
 
         // ── Speed-dependent mechanical steering response ───────────────────
         // Separates mechanical rack response from tyre grip limits.
@@ -71,8 +72,8 @@ namespace F1Sim.Simulation
         public float vBlend = 8.0f;  // m/s
 
         // ── Spin recovery damping ──────────────────────────────────────────
-        public float spinBetaThreshold = 0.10f;   // rad (~5.7 deg, catches oversteer early to prevent spin-outs)
-        public float spinYawDamping    = 4500f;   // N*m*s/rad (firm anti-spin damping to keep rear planted)
+        public float spinBetaThreshold = 0.045f;  // rad (~2.6 deg, catches oversteer early to prevent spin-outs)
+        public float spinYawDamping    = 5200f;   // N*m*s/rad (firm anti-spin damping to keep rear planted)
 
         // ── Powertrain M1 legacy (kept for BicycleModel compatibility) ─────
         public float powerW       = 650000f;

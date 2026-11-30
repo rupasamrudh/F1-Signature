@@ -29,6 +29,12 @@ public class CarController : MonoBehaviour
     public bool IsShifting => model != null ? model.IsShifting : false;
     public float MaxTireSlip => model != null ? model.MaxTireSlip : 0f;
 
+    // ── 4-Wheel Rotational Dynamics Telemetry (Phase 1B) ───────────────────
+    public float WheelOmegaFL => model != null ? model.WheelOmegaFL : 0f;
+    public float WheelOmegaFR => model != null ? model.WheelOmegaFR : 0f;
+    public float WheelOmegaRL => model != null ? model.WheelOmegaRL : 0f;
+    public float WheelOmegaRR => model != null ? model.WheelOmegaRR : 0f;
+
     // ── Pit Limiter & Aero DRS Properties ───────────────────────────────────
     public bool isPitLimiterActive = false;
     public const float PIT_LIMIT_KMH = 80.0f;

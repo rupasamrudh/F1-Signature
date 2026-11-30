@@ -137,12 +137,14 @@
             public float surfaceDragRL = 1.0f;
             public float surfaceDragRR = 1.0f;
 
-            // Braking performance metrics
+            // Braking performance metrics & constraint impulse accounting
             public float currentBrakingDecelG;
             public float lastBrakingPeakDecelG;
             public float initialBrakeFrontN;
             public float initialBrakeRearN;
+            public float LastLongClampImpulse { get; private set; }
             bool isBrakingActive;
+            float tcActuated = 1.0f;
 
             public VehicleDynamics(CarParams p)
             {
@@ -183,7 +185,9 @@
                 lastBrakingPeakDecelG = 0f;
                 initialBrakeFrontN = 0f;
                 initialBrakeRearN = 0f;
+                LastLongClampImpulse = 0f;
                 isBrakingActive = false;
+                tcActuated = 1.0f;
                 foreach (var w in Wheels)
                 {
                     w.Reset();
@@ -346,7 +350,7 @@
                 // Grip limits are handled physically by the tyre model via slip angles.
                 float beta = MathF.Atan2(Vy, MathF.Max(Vx, 5f));
 
-                float uSpeed = MathF.Max(0f, Vx) / P.speedSteerRefSpeed;
+                float uSpeed = MathF.Max(0f, speed) / P.speedSteerRefSpeed;
                 float speedScale = Math.Clamp(1.0f / (1.0f + uSpeed * uSpeed * 0.70f), P.minSteerScale, 1.0f);
                 float mechanicalSteerLimit = P.maxSteerAngle * speedScale * P.steerLimitScale;
                 MechanicalSteerLimit = mechanicalSteerLimit;
@@ -433,8 +437,8 @@
                 }
 
                 // Apply assist to both front wheels equally and clamp within physical rack limits
-                deltaFL = Math.Clamp(deltaFL + DeltaAssist, -P.maxSteerAngle, P.maxSteerAngle);
-                deltaFR = Math.Clamp(deltaFR + DeltaAssist, -P.maxSteerAngle, P.maxSteerAngle);
+                deltaFL = Math.Clamp(deltaFL + DeltaAssist, -mechanicalSteerLimit, mechanicalSteerLimit);
+                deltaFR = Math.Clamp(deltaFR + DeltaAssist, -mechanicalSteerLimit, mechanicalSteerLimit);
                 steerAngleFL = deltaFL;
                 steerAngleFR = deltaFR;
                 finalSteerAngle = (deltaFL + deltaFR) * 0.5f;
@@ -445,14 +449,64 @@
                 float steerFraction = MathF.Abs(steerAngle) / MathF.Max(P.maxSteerAngle, 0.01f);
                 float cornerFactor  = 1f - P.brakeCornerCut * Math.Clamp(steerFraction, 0f, 1f);
 
-                // ── Brakes ────────────────────────────────────────────────────────
-                float effectiveBrake = PT.Gear == -1 ? 0f : brake;
+                // ── Powertrain, Reverse Engagement & Service Braking ──────────────
+                // Service brakes always act cleanly independent of gear direction.
+                // In Reverse gear (Gear == -1, 2-pedal mobile mapping):
+                //   - brake pedal drives backward when stationary/reversing (Vx <= 0.20 m/s)
+                //   - throttle pedal commands 4-wheel service brakes while reversing (Vx < -0.10 m/s or rear spinning backward),
+                //     and shifts back to 1st gear once stopped or moving forward.
+                //   - if moving forward meaningfully (Vx > 0.20 m/s) while in Reverse, brake pedal applies service brakes.
+                float avgRearOmega = (Wheels[2].omega + Wheels[3].omega) * 0.5f;
+                float forwardThrottle = throttle;
+                float reverseDemand = 0f;
+                float effectiveBrake = brake;
+
+                if (PT.Gear == -1)
+                {
+                    bool movingBackward = Vx < -0.005f || avgRearOmega < -0.05f;
+                    bool holdReverseBrake = movingBackward || isBrakingActive;
+                    if (holdReverseBrake && throttle > 0.05f)
+                    {
+                        effectiveBrake = MathF.Max(throttle, brake);
+                        forwardThrottle = 0f;
+                    }
+                    else if (Vx > 0.20f && brake > 0.05f)
+                    {
+                        effectiveBrake = brake;
+                    }
+                    else if (brake > 0.1f && throttle < 0.05f)
+                    {
+                        reverseDemand = brake;
+                        effectiveBrake = 0f;
+                    }
+                    else if (throttle > 0.05f && !holdReverseBrake)
+                    {
+                        PT.Gear = 1; // Stationary and released from reverse braking: engage 1st gear for forward launch
+                        effectiveBrake = 0f;
+                    }
+                    else
+                    {
+                        effectiveBrake = 0f;
+                    }
+                }
+                else
+                {
+                    effectiveBrake = brake;
+                    if (brake > 0.1f && throttle < 0.05f && P.enableAutoReverse && speed < 0.10f && PT.Gear <= 1)
+                    {
+                        PT.Gear = -1; // Engage Reverse only when vehicle is truly stationary
+                        reverseDemand = brake;
+                        effectiveBrake = 0f;
+                    }
+                }
+
+                // ── Brakes (telemetry estimate) ───────────────────────────────────
                 var (bFL, bFR, bRL, bRR) = BrakeModel.Compute(
                     P, effectiveBrake, cornerFactor,
                     FzFL, FzFR, FzRL, FzRR,
                     muFL, muFR, muRLBase, muRRBase);
 
-                if (effectiveBrake > 0.1f)
+                if (effectiveBrake > 0.05f)
                 {
                     if (!isBrakingActive)
                     {
@@ -471,36 +525,12 @@
                     }
                 }
 
-                // ── Powertrain & Reverse Gear Engagement ────────────────────────
-                // When stopped or near stopped (speed < 0.8 m/s) and brake is held without throttle, engage reverse
-                float forwardThrottle = throttle;
-                float reverseDemand = 0f;
-                if (brake > 0.1f && throttle < 0.05f)
-                {
-                    if (PT.Gear == -1)
-                    {
-                        reverseDemand = brake;
-                    }
-                    else if (speed < 0.8f && PT.Gear <= 1)
-                    {
-                        PT.Gear = -1; // Engage Reverse
-                        reverseDemand = brake;
-                    }
-                }
-                else if (throttle > 0.05f)
-                {
-                    if (PT.Gear == -1)
-                    {
-                        PT.Gear = 1; // Shift back to 1st gear on forward throttle
-                    }
-                }
-
                 var (rawWheelTorque, _, _) = Powertrain.Step(P, PT, forwardThrottle, Vx, dt, FzRL, FzRR, Wheels[2].omega, Wheels[3].omega);
                 if (PT.Gear == -1)
                 {
-                    // In reverse: deliver backwards drive torque capped to reverse top speed (~40 km/h)
+                    // In reverse: deliver backwards drive torque capped to reverse top speed (~40 km/h) only when not braking
                     float revCap = Vx < -11f ? 0f : 1f;
-                    rawWheelTorque = -reverseDemand * 4500f * revCap;
+                    rawWheelTorque = (effectiveBrake > 0f || reverseDemand <= 0f) ? 0f : -reverseDemand * 4500f * revCap;
                 }
 
                 float vxFL = Vx - R * twF; float vyFL = Vy + R * a;
@@ -547,8 +577,8 @@
                     tcFactor = 1.0f / (1.0f + excess * excess);
                 }
 
-                // Sideslip & oversteer protection for Traction Control:
-                // If the rear steps out sideways (beta > 3 deg), smoothly modulate drive torque so rear tires regain lateral grip
+                // Sideslip & oversteer protection for Traction Control with smooth ECU actuation filter
+                // to eliminate 60 Hz discrete torque-cut relay oscillation during split-mu / low-speed launches
                 float betaDegCurrent = MathF.Abs(beta * (180f / MathF.PI));
                 if (betaDegCurrent > 3.0f)
                 {
@@ -556,6 +586,9 @@
                     float oversteerTcCut = 1.0f / (1.0f + betaExcess * betaExcess * 2.5f);
                     tcFactor *= oversteerTcCut;
                 }
+                float tcRate = tcFactor < tcActuated ? 25f : 6f;
+                tcActuated += (tcFactor - tcActuated) * (1f - MathF.Exp(-tcRate * dt));
+                float tcApplied = (tcFactor >= 0.9999f && tcActuated >= 0.9999f) ? 1.0f : tcActuated;
 
                 // Corner exit protection: scale drive torque by current rear lateral grip scale when steering or lateral G is non-zero
                 float cornerExitScale = 1.0f;
@@ -564,7 +597,7 @@
                     cornerExitScale = Math.Clamp(RearLateralGripScale, 0.75f, 1.0f);
                 }
 
-                float effectiveTorque = rawWheelTorque * tcFactor * cornerExitScale;
+                float effectiveTorque = rawWheelTorque * cornerExitScale;
 
                 float fxMaxRL = muRL * FzRL;
                 float fxMaxRR = muRR * FzRR;
@@ -583,156 +616,37 @@
                     effectiveTorque = MathF.Min(effectiveTorque, maxAllowableRearForce * rTire);
                 }
 
+                // Apply smoothed ECU traction-control modulation proportionally to grip-bounded drive torque
+                if (effectiveTorque > 0f)
+                {
+                    effectiveTorque *= tcApplied;
+                }
+
                 // Limited slip differential (diffLockFrac)
-                // Slower wheel gets extra drive torque in proportion to speed difference, capped by diffLockFrac
+                // Slower wheel gets extra drive torque in proportion to speed difference in rotation direction, capped by diffLockFrac
                 float deltaOmega = Wheels[2].omega - Wheels[3].omega;
-                float avgOmega   = MathF.Max(MathF.Abs((Wheels[2].omega + Wheels[3].omega) * 0.5f), 1.0f);
-                float normDiff   = Math.Clamp(deltaOmega / avgOmega, -1f, 1f);
+                float avgOmega   = (Wheels[2].omega + Wheels[3].omega) * 0.5f;
+                float direction  = MathF.Sign(avgOmega);
+                if (MathF.Abs(direction) < 0.001f) direction = 1f;
+
+                float normDiff   = Math.Clamp((deltaOmega * direction) / MathF.Max(MathF.Abs(avgOmega), 1f), -1f, 1f);
                 float transferFrac = Math.Clamp(normDiff * 1.5f, -P.diffLockFrac, P.diffLockFrac);
 
                 float torqueRL = effectiveTorque * (0.5f - 0.5f * transferFrac);
                 float torqueRR = effectiveTorque * (0.5f + 0.5f * transferFrac);
 
-                // Compute physical Brake Torques for each wheel
-                float[] slips = { slipFL, slipFR, slipRL, slipRR };
-                float[] loads = { FzFL, FzFR, FzRL, FzRR };
-                float[] mus   = { muFL, muFR, muRL, muRR };
-                var (tbFL, tbFR, tbRL, tbRR) = BrakeModel.ComputeBrakeTorques(
-                    P, effectiveBrake, cornerFactor, rTire, slips, loads, mus);
-
+                // Compute physical Brake Torques for each wheel (with wheel velocities for reverse ABS symmetry)
+                float[] slips   = { slipFL, slipFR, slipRL, slipRR };
+                float[] loads   = { FzFL, FzFR, FzRL, FzRR };
+                float[] mus     = { muFL, muFR, muRL, muRR };
                 float[] vWheels = { vWheelFL, vWheelFR, vWheelRL, vWheelRR };
+                var (tbFL, tbFR, tbRL, tbRR) = BrakeModel.ComputeBrakeTorques(
+                    P, effectiveBrake, cornerFactor, rTire, slips, loads, mus, vWheels);
+
                 float[] tDrives = { 0f, 0f, torqueRL, torqueRR };
                 float[] tBrakes = { tbFL, tbFR, tbRL, tbRR };
 
-                float[] fxDelivered = new float[4];
-
-                // ── Solve 4-Wheel Rotational Dynamics: I * d(omega)/dt = Tdrive - Tbrake - Fx * R ──
-                for (int i = 0; i < 4; i++)
-                {
-                    float td = tDrives[i];
-                    float tb = tBrakes[i];
-                    float vW = vWheels[i];
-                    float fz = loads[i];
-                    float mu = mus[i];
-                    float fxMax = mu * fz;
-                    float w0 = Wheels[i].omega;
-
-                    if (i < 2 && tb <= 0.001f)
-                    {
-                        // Free-rolling undriven front wheel follows road speed with zero contact drag
-                        Wheels[i].omega = vW / rTire;
-                        Wheels[i].kappa = 0f;
-                        Wheels[i].driveTorque = 0f;
-                        Wheels[i].brakeTorque = 0f;
-                        Wheels[i].reactionTorque = 0f;
-                        Wheels[i].netTorque = 0f;
-                        Wheels[i].fx = 0f;
-                        fxDelivered[i] = 0f;
-                        TireModel.RelaxKappa(ref Wheels[i].kappaLag, 0f, MathF.Abs(vW), dt, P.relaxLength);
-                        continue;
-                    }
-
-                    // Caliper brake torque always acts to oppose rotational motion
-                    float brakeDir = MathF.Sign(w0);
-                    if (MathF.Abs(w0) < 0.001f)
-                    {
-                        brakeDir = MathF.Sign(td); // Resist applied drive torque when stationary
-                    }
-                    float appliedBrakeTorque = brakeDir * tb;
-
-                    if (fz <= 0.001f)
-                    {
-                        // ── Airborne / Unloaded Wheel ──
-                        // Zero tyre contact forces: Fx = 0, Fy = 0, Reaction Torque = 0
-                        // Rotates purely according to Newton-Euler rigid body angular acceleration
-                        float netT = td - appliedBrakeTorque;
-                        if (tb > 0.01f && MathF.Abs(w0) > 0.001f && MathF.Sign(w0 + (netT * invIw) * dt) != MathF.Sign(w0))
-                        {
-                            Wheels[i].omega = 0f;
-                        }
-                        else
-                        {
-                            Wheels[i].omega += (netT * invIw) * dt;
-                        }
-
-                        Wheels[i].kappa = TireModel.CalcSlipRatio(Wheels[i].omega, vW, rTire);
-                        Wheels[i].driveTorque = td;
-                        Wheels[i].brakeTorque = tb;
-                        Wheels[i].reactionTorque = 0f;
-                        Wheels[i].netTorque = td - appliedBrakeTorque;
-                        Wheels[i].fx = 0f;
-                        Wheels[i].fy = 0f;
-                        fxDelivered[i] = 0f;
-                    }
-                    else
-                    {
-                        // ── Ground Contact Wheel (Semi-Implicit Physical Solution) ──
-                        float cKappa = MathF.Max(P.pacBx * fxMax, 1000f);
-                        float denomV = MathF.Max(MathF.Abs(vW), MathF.Max(MathF.Abs(rTire * w0), 0.5f));
-                        float dFx_dOmega = cKappa * (rTire / denomV);
-
-                        float kappa0 = TireModel.CalcSlipRatio(w0, vW, rTire);
-                        float fx0 = TireModel.Longitudinal(P, kappa0, fxMax);
-                        float tauReact0 = -fx0 * rTire;
-
-                        float netTorque0 = td - appliedBrakeTorque + tauReact0;
-
-                        // Semi-implicit stabilizing denominator: eliminates stiff ODE numerical chatter
-                        float dOmega = netTorque0 / (Wheels[i].inertia / dt + rTire * rTire * dFx_dOmega);
-                        float wNew = w0 + dOmega;
-
-                        // Physical wheel lockup / standstill condition:
-                        if (tb > 0.1f && MathF.Abs(w0) > 0.01f && MathF.Sign(wNew) != MathF.Sign(w0))
-                        {
-                            // Braking torque brought wheel through zero
-                            // If brake torque exceeds available tyre grip torque capacity, wheel locks solid at 0!
-                            if (tb >= fxMax * rTire * 0.90f)
-                            {
-                                wNew = 0f;
-                            }
-                        }
-                        else if (MathF.Abs(wNew) < 0.2f && MathF.Abs(vW) < 0.2f && tb > 0.1f)
-                        {
-                            wNew = 0f; // Standstill hold
-                        }
-
-                        Wheels[i].omega = wNew;
-                        float kappaFinal = TireModel.CalcSlipRatio(wNew, vW, rTire);
-                        Wheels[i].kappa = kappaFinal;
-
-                        float fxDeliv = TireModel.Longitudinal(P, kappaFinal, fxMax);
-                        if (P.rearLateralReserve > 0f && (i == 2 || i == 3) && td > 0f)
-                        {
-                            float capRear = fxMax * maxRearLongFrac;
-                            fxDeliv = Math.Clamp(fxDeliv, -capRear, capRear);
-                        }
-                        float tauReactFinal = -fxDeliv * rTire;
-
-                        Wheels[i].driveTorque = td;
-                        Wheels[i].brakeTorque = tb;
-                        Wheels[i].reactionTorque = tauReactFinal;
-                        Wheels[i].netTorque = td - appliedBrakeTorque + tauReactFinal;
-                        fxDelivered[i] = fxDeliv;
-                    }
-
-                    // Slip relaxation per wheel
-                    TireModel.RelaxKappa(ref Wheels[i].kappaLag, Wheels[i].kappa, MathF.Abs(vW), dt, P.relaxLength);
-                }
-
-                float fxFL = fxDelivered[0];
-                float fxFR = fxDelivered[1];
-                float fxRL = fxDelivered[2];
-                float fxRR = fxDelivered[3];
-
-                float fxMaxFL = muFL * FzFL; float fxMaxFR = muFR * FzFR;
-                float fxMaxRL = muRL * FzRL; float fxMaxRR = muRR * FzRR;
-
-                // Rear traction telemetry (combined rear)
-                float rearFxTotal = MathF.Abs(fxRL) + MathF.Abs(fxRR);
-                float rearFxMax   = fxMaxRL + fxMaxRR;
-                RearTractionUse = rearFxTotal / MathF.Max(rearFxMax, 1f);
-
-                // ── Slip angles per wheel ─────────────────────────────────────────
+                // ── Slip angles and raw lateral force demands per wheel ───────────
                 // Corner positions (body frame, x forward, y left):
                 // FL: (a, +twF), FR: (a, -twF), RL: (-b, +twR), RR: (-b, -twR)
                 float spFL = MathF.Max(MathF.Sqrt(vxFL*vxFL + vyFL*vyFL), 0.5f);
@@ -752,36 +666,205 @@
                 TireModel.RelaxAngle(ref Wheels[2].alphaLag, alphaTargetRL, spRL, dt, P.relaxLength);
                 TireModel.RelaxAngle(ref Wheels[3].alphaLag, alphaTargetRR, spRR, dt, P.relaxLength);
 
-                // ── Lateral tire forces ───────────────────────────────────────────
-                float ellipFL = TireModel.EllipseScale(fxFL, fxMaxFL, P.lateralGripFloor);
-                float ellipFR = TireModel.EllipseScale(fxFR, fxMaxFR, P.lateralGripFloor);
-                float ellipRL = TireModel.EllipseScale(fxRL, fxMaxRL, P.lateralGripFloor);
-                float ellipRR = TireModel.EllipseScale(fxRR, fxMaxRR, P.lateralGripFloor);
+                float[] fxDelivered = new float[4];
+                float[] fyDelivered = new float[4];
 
-                RearLateralGripScale = (ellipRL + ellipRR) * 0.5f;
-
-                float fyRawFL = -TireModel.Lateral(P, Wheels[0].alphaLag, muFL * FzFL);
-                float fyRawFR = -TireModel.Lateral(P, Wheels[1].alphaLag, muFR * FzFR);
-                float fyRawRL = -TireModel.Lateral(P, Wheels[2].alphaLag, muRL * FzRL);
-                float fyRawRR = -TireModel.Lateral(P, Wheels[3].alphaLag, muRR * FzRR);
-
-                float fyFL = fyRawFL * ellipFL;
-                float fyFR = fyRawFR * ellipFR;
-                float fyRL = fyRawRL * ellipRL;
-                float fyRR = fyRawRR * ellipRR;
-
-                // Friction ellipse de-rating on longitudinal force under lateral slip
-                float EllipseX(float fy, float fyMax, float fx)
+                // ── Solve 4-Wheel Rotational Dynamics: Implicit Coulomb Backward Euler ──
+                // Solves: Iw * (wNew - w0) / dt = Td - Tb_coulomb(wNew) - Rw * Fx(wNew)
+                // guaranteeing identical final contact force Fx(wNew) in wheel angular momentum and chassis integration.
+                for (int i = 0; i < 4; i++)
                 {
-                    if (fyMax <= 1f) return 0f;
-                    float k = Math.Clamp(MathF.Abs(fy) / fyMax, 0f, 1f);
-                    float scale = MathF.Sqrt(MathF.Max(0f, 1f - k * k));
-                    return fx * MathF.Max(scale, 0.40f);
+                    float td = tDrives[i];
+                    float tb = tBrakes[i];
+                    float vW = vWheels[i];
+                    float fz = loads[i];
+                    float mu = mus[i];
+                    float fxMax = mu * fz;
+                    double iwOverDt = Math.Max((double)Wheels[i].inertia, 0.01) / (double)dt;
+                    double w0 = Wheels[i].omega;
+                    float alphaLag = Wheels[i].alphaLag;
+
+                    if (fz <= 0.001f)
+                    {
+                        // ── Airborne / Unloaded Wheel ──
+                        // Zero tyre contact forces (Fx = 0, Fy = 0, Reaction Torque = 0).
+                        // Exact Coulomb differential inclusion at w = 0: |tauNeed| <= tb -> holds cleanly at 0.
+                        double tauNeed = (double)td + iwOverDt * w0;
+                        double wAirNew;
+                        double appliedTb;
+                        if (Math.Abs(tauNeed) <= (double)tb)
+                        {
+                            wAirNew = 0.0;
+                            appliedTb = tauNeed;
+                        }
+                        else
+                        {
+                            double dirSign = tauNeed > 0.0 ? 1.0 : -1.0;
+                            appliedTb = dirSign * (double)tb;
+                            wAirNew = w0 + ((double)td - appliedTb) / iwOverDt;
+                        }
+
+                        Wheels[i].omega = (float)wAirNew;
+                        Wheels[i].kappa = TireModel.CalcSlipRatio(Wheels[i].omega, vW, rTire);
+                        Wheels[i].driveTorque = td;
+                        Wheels[i].brakeTorque = tb;
+                        Wheels[i].appliedBrakeTorque = (float)appliedTb;
+                        Wheels[i].reactionTorque = 0f;
+                        Wheels[i].netTorque = (float)((double)td - appliedTb);
+                        Wheels[i].fx = 0f;
+                        Wheels[i].fy = 0f;
+                        fxDelivered[i] = 0f;
+                        fyDelivered[i] = 0f;
+                    }
+                    else
+                    {
+                        // ── Ground Contact Wheel: Coulomb Complementarity Backward Euler Root Solve ──
+                        float capRear = (P.rearLateralReserve > 0f && (i == 2 || i == 3) && td > 0f) ? fxMax * maxRearLongFrac : 0f;
+
+                        // Evaluate exact contact reaction torque at omega = 0 to test Coulomb static/capture inclusion:
+                        // Caliper static friction can arrest/hold omega_new = 0 iff |Td + tauReact(0) + (Iw/dt)*w0| <= Tb.
+                        float kappaZero = TireModel.CalcSlipRatio(0f, vW, rTire);
+                        var (fxZero, fyZero) = TireModel.CombinedForces(P, kappaZero, alphaLag, fxMax, fxMax, capRear);
+                        double tauReactZero = -(double)fxZero * (double)rTire;
+                        double tauNeed = (double)td + tauReactZero + iwOverDt * w0;
+
+                        if (Math.Abs(tauNeed) <= (double)tb)
+                        {
+                            double appliedTb = tauNeed;
+                            Wheels[i].omega = 0f;
+                            Wheels[i].kappa = kappaZero;
+                            Wheels[i].driveTorque = td;
+                            Wheels[i].brakeTorque = tb;
+                            Wheels[i].appliedBrakeTorque = (float)appliedTb;
+                            Wheels[i].reactionTorque = (float)tauReactZero;
+                            Wheels[i].netTorque = (float)((double)td - appliedTb + tauReactZero);
+                            Wheels[i].fx = fxZero;
+                            Wheels[i].fy = fyZero;
+                            fxDelivered[i] = fxZero;
+                            fyDelivered[i] = fyZero;
+                        }
+                        else
+                        {
+                            // Active rotation strictly on side dirSign = sign(tauNeed):
+                            // R(delta) = (Iw/dt)*delta - (Td - dirSign*Tb) + Rw*Fx(w0 + delta) = 0
+                            // Guaranteed: at delta = -w0 (w=0), dirSign * R(-w0) = -(|tauNeed| - Tb) < 0.
+                            double dirSign = tauNeed > 0.0 ? 1.0 : -1.0;
+                            double appliedTb = dirSign * (double)tb;
+                            double extTorque = (double)td - appliedTb;
+
+                            double EvalResidual(double delta, out float fxOut, out float fyOut, out float kappaOut)
+                            {
+                                float wCand = (float)(w0 + delta);
+                                kappaOut = TireModel.CalcSlipRatio(wCand, vW, rTire);
+                                (fxOut, fyOut) = TireModel.CombinedForces(P, kappaOut, alphaLag, fxMax, fxMax, capRear);
+                                return iwOverDt * delta - extTorque + (double)rTire * fxOut;
+                            }
+
+                            // Analytic outer bound from |Fx| <= fxMax guarantees a sign-changing bracket [lo, hi]
+                            double maxDelta = (Math.Abs(extTorque) + (double)rTire * fxMax) / iwOverDt + 1e-3;
+                            double dZero = -w0;
+                            double lo, hi;
+                            if (dirSign > 0.0)
+                            {
+                                lo = dZero;
+                                hi = Math.Max(0.0, dZero) + maxDelta;
+                                for (int ex = 0; ex < 8 && EvalResidual(hi, out _, out _, out _) < 0.0; ex++)
+                                    hi = lo + 2.0 * (hi - lo);
+                            }
+                            else
+                            {
+                                hi = dZero;
+                                lo = Math.Min(0.0, dZero) - maxDelta;
+                                for (int ex = 0; ex < 8 && EvalResidual(lo, out _, out _, out _) > 0.0; ex++)
+                                    lo = hi - 2.0 * (hi - lo);
+                            }
+
+                            double dCur = Math.Clamp(0.0, lo, hi);
+                            if (dCur <= lo || dCur >= hi) dCur = 0.5 * (lo + hi);
+
+                            double fCur = EvalResidual(dCur, out float fxFinal, out float fyFinal, out float kappaFinal);
+                            double tol = Math.Max(1e-5, 1e-6 * (Math.Abs(extTorque) + (double)rTire * fxMax));
+                            double prevWidth = hi - lo;
+                            int slowProgress = 0;
+
+                            for (int it = 0; it < 24; it++)
+                            {
+                                if (Math.Abs(fCur) <= tol || (hi - lo) <= 1e-7 * (1.0 + Math.Abs(w0 + dCur)))
+                                    break;
+
+                                if (fCur < 0.0) lo = dCur;
+                                else hi = dCur;
+
+                                double curWidth = hi - lo;
+                                bool forceBisect = false;
+                                if (curWidth > 0.7 * prevWidth)
+                                {
+                                    slowProgress++;
+                                    if (slowProgress >= 2) { forceBisect = true; slowProgress = 0; }
+                                }
+                                else slowProgress = 0;
+                                prevWidth = curWidth;
+
+                                double dNext = 0.5 * (lo + hi);
+                                if (!forceBisect)
+                                {
+                                    double eps = Math.Max(1e-4, 1e-4 * (1.0 + Math.Abs(w0 + dCur)));
+                                    double fPert = EvalResidual(dCur + eps, out _, out _, out _);
+                                    double dRdD = (fPert - fCur) / eps;
+                                    if (dRdD > iwOverDt * 0.25)
+                                    {
+                                        double cand = dCur - fCur / dRdD;
+                                        if (cand > lo && cand < hi) dNext = cand;
+                                    }
+                                }
+
+                                if (Math.Abs(dNext - dCur) <= 1e-10) break;
+                                dCur = dNext;
+                                fCur = EvalResidual(dCur, out fxFinal, out fyFinal, out kappaFinal);
+                            }
+
+                            float wNew = (float)(w0 + dCur);
+                            float tauReactFinal = -fxFinal * rTire;
+
+                            Wheels[i].omega = wNew;
+                            Wheels[i].kappa = kappaFinal;
+                            Wheels[i].driveTorque = td;
+                            Wheels[i].brakeTorque = tb;
+                            Wheels[i].appliedBrakeTorque = (float)appliedTb;
+                            Wheels[i].reactionTorque = tauReactFinal;
+                            Wheels[i].netTorque = (float)(extTorque + (double)tauReactFinal);
+                            Wheels[i].fx = fxFinal;
+                            Wheels[i].fy = fyFinal;
+                            fxDelivered[i] = fxFinal;
+                            fyDelivered[i] = fyFinal;
+                        }
+                    }
+
+                    // Slip relaxation per wheel
+                    TireModel.RelaxKappa(ref Wheels[i].kappaLag, Wheels[i].kappa, MathF.Abs(vW), dt, P.relaxLength);
                 }
-                fxFL = EllipseX(fyFL, fxMaxFL, fxFL);
-                fxFR = EllipseX(fyFR, fxMaxFR, fxFR);
-                fxRL = EllipseX(fyRL, fxMaxRL, fxRL);
-                fxRR = EllipseX(fyRR, fxMaxRR, fxRR);
+
+                float fxFL = fxDelivered[0];
+                float fxFR = fxDelivered[1];
+                float fxRL = fxDelivered[2];
+                float fxRR = fxDelivered[3];
+
+                float fyFL = fyDelivered[0];
+                float fyFR = fyDelivered[1];
+                float fyRL = fyDelivered[2];
+                float fyRR = fyDelivered[3];
+
+                float fxMaxFL = muFL * FzFL; float fxMaxFR = muFR * FzFR;
+
+                // Rear traction telemetry (combined rear)
+                float rearFxTotal = MathF.Abs(fxRL) + MathF.Abs(fxRR);
+                float rearFxMax   = fxMaxRL + fxMaxRR;
+                RearTractionUse = rearFxTotal / MathF.Max(rearFxMax, 1f);
+
+                // Rear lateral grip scale telemetry from Pacejka '96 Gyk weighting
+                float gykRL = TireModel.Gyk(Wheels[2].kappa, Wheels[2].alphaLag);
+                float gykRR = TireModel.Gyk(Wheels[3].kappa, Wheels[3].alphaLag);
+                RearLateralGripScale = (gykRL + gykRR) * 0.5f;
 
                 Wheels[0].fx = fxFL; Wheels[0].fy = fyFL;
                 Wheels[1].fx = fxFR; Wheels[1].fy = fyFR;
@@ -842,23 +925,31 @@
                     mz -= P.spinYawDamping * R;
 
                 // ── Euler integration ────────────────────────────────────────────
+                float prevVx = Vx;
                 Vx += (fxBody / P.mass + Vy * R) * dt;
                 Vy += (fyBody / P.mass - Vx * R) * dt;
                 R  += (mz / P.yawInertia) * dt;
                 Ax += (fxBody / P.mass - Ax) * MathF.Min(1f, dt * 20f);
 
                 float currentSpeed = MathF.Sqrt(Vx * Vx + Vy * Vy);
+                LastLongClampImpulse = 0f;
 
                 if (PT.Gear == -1)
                 {
                     if (Vx < -11f) Vx = -11f; // ~40 km/h reverse limit
+                    if (prevVx <= 0.001f && Vx > 0f && MathF.Abs(trackPitchRad) < 0.01f && effectiveBrake > 0.05f && reverseDemand <= 0f)
+                    {
+                        LastLongClampImpulse = P.mass * (0f - Vx);
+                        Vx = 0f;
+                    }
                 }
                 else
                 {
-                    // Only clamp backwards creep when the car is essentially stationary (< 0.5 m/s) and not in a dynamic slide/spin.
-                    // During a high-speed spin or slide, backwards body velocity (Vx < 0) is physically expected as the vehicle rotates.
-                    if (Vx < 0f && currentSpeed < 0.5f && MathF.Abs(R) < 0.5f)
+                    // In forward gears, only clamp zero-crossing overshoot when stopping forward travel on flat ground;
+                    // rolling backward at speed under brakes decelerates smoothly via tyres without teleporting Vx = 0.
+                    if (prevVx >= -0.001f && Vx < 0f && MathF.Abs(trackPitchRad) < 0.01f && (isBrakingActive || currentSpeed < 0.5f))
                     {
+                        LastLongClampImpulse = P.mass * (0f - Vx);
                         Vx = 0f;
                     }
                 }
@@ -892,8 +983,10 @@
                     {
                         float w    = Math.Clamp(Vx / P.vBlend, 0f, 1f);
                         float rKin = Vx * MathF.Tan(finalSteerAngle) / L;
-                        R  = rKin + (R - rKin) * w;
-                        Vy *= w;
+                        // Timestep-consistent exponential blend toward kinematic bicycle tracking below vBlend
+                        float blendAlpha = 1f - MathF.Exp(-30f * (1f - w) * dt);
+                        R  += (rKin - R) * blendAlpha;
+                        Vy *= (1f - blendAlpha);
                     }
                 }
 

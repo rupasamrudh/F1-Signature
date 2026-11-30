@@ -18,10 +18,11 @@ namespace F1Sim.Simulation
         public float fz;             // current normal load (N)
 
         // Applied Torques & Reactions
-        public float driveTorque;    // applied powertrain drive torque (N*m)
-        public float brakeTorque;    // applied mechanical brake torque (N*m, positive magnitude)
-        public float reactionTorque; // tyre contact reaction torque (-Fx * R) (N*m)
-        public float netTorque;      // net torque accelerating the wheel (N*m)
+        public float driveTorque;        // applied powertrain drive torque (N*m)
+        public float brakeTorque;        // requested caliper brake capacity (N*m, non-negative magnitude)
+        public float appliedBrakeTorque; // realized signed Coulomb caliper brake torque opposing rotation (N*m)
+        public float reactionTorque;     // tyre contact reaction torque (-Fx * R) (N*m)
+        public float netTorque;          // net torque accelerating the wheel (N*m)
 
         // Contact Forces (in wheel plane)
         public float fx;             // longitudinal tyre contact force (N, positive = driving forward)
@@ -33,17 +34,18 @@ namespace F1Sim.Simulation
 
         public void Reset()
         {
-            omega          = 0f;
-            alphaLag       = 0f;
-            kappa          = 0f;
-            kappaLag       = 0f;
-            driveTorque    = 0f;
-            brakeTorque    = 0f;
-            reactionTorque = 0f;
-            netTorque      = 0f;
-            fx             = 0f;
-            fy             = 0f;
-            fz             = 0f;
+            omega              = 0f;
+            alphaLag           = 0f;
+            kappa              = 0f;
+            kappaLag           = 0f;
+            driveTorque        = 0f;
+            brakeTorque        = 0f;
+            appliedBrakeTorque = 0f;
+            reactionTorque     = 0f;
+            netTorque          = 0f;
+            fx                 = 0f;
+            fy                 = 0f;
+            fz                 = 0f;
         }
     }
 
@@ -71,6 +73,21 @@ namespace F1Sim.Simulation
             return d * MathF.Sin(p.pacCx * MathF.Atan(bx - p.pacEx * (bx - MathF.Atan(bx))));
         }
 
+        /// <summary>
+        /// Exact analytical Pacejka longitudinal force slope with respect to slip ratio dFx0/dKappa (N).
+        /// Evaluates the tangent stiffness of the longitudinal Pacejka magic formula.
+        /// </summary>
+        public static float LongitudinalSlope(CarParams p, float kappa, float d)
+        {
+            if (d <= 0f) return 0f;
+            float bx = p.pacBx * kappa;
+            float atanBx = MathF.Atan(bx);
+            float u = bx - p.pacEx * (bx - atanBx);
+            float duDk = p.pacBx * (1.0f - p.pacEx * (1.0f - 1.0f / (1.0f + bx * bx)));
+            float atanU = MathF.Atan(u);
+            return d * MathF.Cos(p.pacCx * atanU) * (p.pacCx / (1.0f + u * u)) * duDk;
+        }
+
         /// Standard ISO/SAE longitudinal slip ratio:
         /// kappa = (R * omega - vx) / max(|vx|, |R * omega|, vEps)
         public static float CalcSlipRatio(float omega, float vxWheel, float radius, float vEps = 0.5f)
@@ -78,6 +95,67 @@ namespace F1Sim.Simulation
             float vWheel = radius * omega;
             float denom = MathF.Max(MathF.Abs(vxWheel), MathF.Max(MathF.Abs(vWheel), vEps));
             return (vWheel - vxWheel) / denom;
+        }
+
+        /// Pacejka 1996 combined slip longitudinal weighting function Gxa:
+        /// Models the smooth continuous reduction in longitudinal force due to lateral slip angle alpha.
+        /// Evaluates algebraically: Gxa = 1 / sqrt(1 + (Bxa * alpha)^2)
+        public static float Gxa(float alpha, float kappa, float rBx1 = 6.0f, float rBx2 = 6.0f)
+        {
+            float bXa = rBx1 / MathF.Sqrt(1.0f + (rBx2 * kappa) * (rBx2 * kappa));
+            float z = bXa * MathF.Abs(alpha);
+            return 1.0f / MathF.Sqrt(1.0f + z * z);
+        }
+
+        /// Pacejka 1996 combined slip lateral weighting function Gyk:
+        /// Models the smooth continuous reduction in lateral force due to longitudinal slip ratio kappa.
+        /// Evaluates algebraically: Gyk = 1 / sqrt(1 + (Byk * kappa)^2)
+        public static float Gyk(float kappa, float alpha, float rBy1 = 8.0f, float rBy2 = 4.0f)
+        {
+            float bYk = rBy1 / MathF.Sqrt(1.0f + (rBy2 * alpha) * (rBy2 * alpha));
+            float z = bYk * MathF.Abs(kappa);
+            return 1.0f / MathF.Sqrt(1.0f + z * z);
+        }
+
+        /// Pacejka 1996 combined-slip force evaluator:
+        /// Computes simultaneous longitudinal (Fx) and lateral (Fy) forces from pure Pacejka curves
+        /// weighted by Gxa and Gyk, strictly bounded by the friction circle envelope without artificial floors.
+        public static (float fx, float fy) CombinedForces(
+            CarParams p,
+            float kappa,
+            float alpha,
+            float fxMax,
+            float fyMax,
+            float fxDemandCap = 0f)
+        {
+            if (fxMax <= 0.001f || fyMax <= 0.001f)
+                return (0f, 0f);
+
+            // Pure force demands
+            float fx0 = Longitudinal(p, kappa, fxMax);
+            if (fxDemandCap > 0.001f)
+            {
+                fx0 = Math.Clamp(fx0, -fxDemandCap, fxDemandCap);
+            }
+            float fy0 = -Lateral(p, alpha, fyMax);
+
+            // Pacejka '96 combined slip weighting
+            float gxa = Gxa(alpha, kappa);
+            float gyk = Gyk(kappa, alpha);
+
+            float fx = fx0 * gxa;
+            float fy = fy0 * gyk;
+
+            // Strict envelope enforcement: guarantee (fx/fxMax)^2 + (fy/fyMax)^2 <= 1.0000
+            float normSq = (fx / fxMax) * (fx / fxMax) + (fy / fyMax) * (fy / fyMax);
+            if (normSq > 1.0f)
+            {
+                float invNorm = 1.0f / MathF.Sqrt(normSq);
+                fx *= invNorm;
+                fy *= invNorm;
+            }
+
+            return (fx, fy);
         }
 
         /// Friction ellipse: returns lateral scale factor given longitudinal use fraction.

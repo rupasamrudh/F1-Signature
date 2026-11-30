@@ -41,6 +41,7 @@ namespace F1Sim.Simulation
         }
 
         /// Compute per-wheel mechanical brake torque demand (N*m, positive retarding magnitude).
+        /// Optional wheel longitudinal velocities enable direction-aware ABS slip detection in reverse.
         public static (float tbFL, float tbFR, float tbRL, float tbRR) ComputeBrakeTorques(
             CarParams p,
             float brake,
@@ -48,7 +49,8 @@ namespace F1Sim.Simulation
             float rTire,
             float[] kappa,
             float[] fz,
-            float[] mu)
+            float[] mu,
+            float[] vWheels = null)
         {
             float brakeTotalN = brake * p.totalBrakeForceN * Math.Clamp(cornerFactor, 0f, 1f);
             float frontShareN = brakeTotalN * p.brakeBiasFront;
@@ -65,27 +67,34 @@ namespace F1Sim.Simulation
                 return (rawFL, rawFR, rawRL, rawRR);
             }
 
-            // ABS active: modulate brake torque based on actual wheel slip and peak grip capacity
-            float ModulateABS(float rawTorque, float slip, float load, float friction, float absCapFrac)
+            // ABS active: modulate brake torque based on directional braking slip and peak grip capacity
+            float ModulateABS(float rawTorque, float slip, float vW, float load, float friction, float absCapFrac)
             {
                 if (load <= 0.001f) return 0f; // Unloaded wheel generates 0 brake reaction
                 float maxGripTorque = absCapFrac * friction * load * rTire;
                 float torque = MathF.Min(rawTorque, maxGripTorque);
 
-                // If wheel slip exceeds optimal braking peak (-0.14), modulate torque down
-                if (slip < -0.14f)
+                // Directional braking slip is negative when wheel decelerates faster than travel speed
+                // (both in forward braking vW > 0, slip < 0 and reverse braking vW < 0, slip > 0)
+                float dirSlip = MathF.Abs(vW) > 0.5f ? MathF.Sign(vW) * slip : slip;
+                if (dirSlip < -0.14f)
                 {
-                    float excessSlip = -slip - 0.14f;
+                    float excessSlip = -dirSlip - 0.14f;
                     float slipCut = Math.Clamp(1.0f - excessSlip * 4.0f, 0.20f, 1.0f);
                     torque *= slipCut;
                 }
                 return torque;
             }
 
-            float tbFL = ModulateABS(rawFL, kappa[0], fz[0], mu[0], p.absFrac);
-            float tbFR = ModulateABS(rawFR, kappa[1], fz[1], mu[1], p.absFrac);
-            float tbRL = ModulateABS(rawRL, kappa[2], fz[2], mu[2], p.rearAbsFrac);
-            float tbRR = ModulateABS(rawRR, kappa[3], fz[3], mu[3], p.rearAbsFrac);
+            float vFL = vWheels != null ? vWheels[0] : 1f;
+            float vFR = vWheels != null ? vWheels[1] : 1f;
+            float vRL = vWheels != null ? vWheels[2] : 1f;
+            float vRR = vWheels != null ? vWheels[3] : 1f;
+
+            float tbFL = ModulateABS(rawFL, kappa[0], vFL, fz[0], mu[0], p.absFrac);
+            float tbFR = ModulateABS(rawFR, kappa[1], vFR, fz[1], mu[1], p.absFrac);
+            float tbRL = ModulateABS(rawRL, kappa[2], vRL, fz[2], mu[2], p.rearAbsFrac);
+            float tbRR = ModulateABS(rawRR, kappa[3], vRR, fz[3], mu[3], p.rearAbsFrac);
 
             return (tbFL, tbFR, tbRL, tbRR);
         }

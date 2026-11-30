@@ -24,23 +24,19 @@ public class CarAudioManager : MonoBehaviour
     [SerializeField] private AudioMixerGroup engineGroup;
     [SerializeField] private AudioMixerGroup sfxGroup;
 
-    [Header("Ferrari SF-26 Audio Clips (The 3 Canonical Sounds + Tyres)")]
+    [Header("Ferrari SF-26 Audio Clips (The 3 Canonical Sounds)")]
     [Tooltip("Authentic Ferrari SF-26 standing start & continuous engine sound")]
     [SerializeField] private AudioClip sf26StandingStartClip;
     [Tooltip("Authentic Ferrari SF-26 pneumatic ignition cut upshift pop")]
     [SerializeField] private AudioClip sf26GearUpshiftClip;
     [Tooltip("Authentic Ferrari SF-26 electronic throttle blip downshift snap")]
     [SerializeField] private AudioClip sf26GearDownshiftClip;
-    [Tooltip("Authentic tyre screech sound for sliding, locking, and wheelspin")]
-    [SerializeField] private AudioClip tyreScreechClip;
 
     [Header("Audio Sources")]
     [Tooltip("Primary continuous engine audio source")]
     [SerializeField] private AudioSource engineSource;
     [Tooltip("Shift audio source playing SF-26 upshifts and downshifts")]
     [SerializeField] private AudioSource gearShiftSource;
-    [Tooltip("Continuous tyre screech audio source")]
-    [SerializeField] private AudioSource tyreScreechSource;
 
     [Header("Spatial Audio Settings")]
     [Range(0f, 1f)] [SerializeField] private float cockpitSpatialBlend = 0.0f;
@@ -62,7 +58,6 @@ public class CarAudioManager : MonoBehaviour
     private float _smoothedBrake = 0f;
     private float _smoothedRpm = 1000f;
     private float _rpmVelocity = 0f;
-    private float _smoothedTyreScreechVol = 0f;
     private ChaseCamera _cachedChaseCam;
 
     void Awake()
@@ -87,7 +82,6 @@ public class CarAudioManager : MonoBehaviour
         if (sf26StandingStartClip == null) sf26StandingStartClip = Resources.Load<AudioClip>("Audio/SF26_Standing_Start");
         if (sf26GearUpshiftClip == null)   sf26GearUpshiftClip   = Resources.Load<AudioClip>("Audio/SF26_Gear_Upshift");
         if (sf26GearDownshiftClip == null) sf26GearDownshiftClip = Resources.Load<AudioClip>("Audio/SF26_Gear_Downshift");
-        if (tyreScreechClip == null)       tyreScreechClip       = Resources.Load<AudioClip>("Audio/Tyre_Screech");
 
         if (audioMixer == null)
         {
@@ -140,8 +134,6 @@ public class CarAudioManager : MonoBehaviour
 
         // Start the single continuous Ferrari SF-26 engine source
         StartLoopingSource(engineSource, sf26StandingStartClip, initialVolume: 0.35f);
-        // Start tyre screech looping source (muted until slip/scrub occurs)
-        StartLoopingSource(tyreScreechSource, tyreScreechClip, initialVolume: 0.0f);
     }
 
     void Update()
@@ -152,7 +144,6 @@ public class CarAudioManager : MonoBehaviour
         UpdateCameraSpatialBlend();
         UpdatePlayerInputEngineAudio();
         UpdateGearShiftAudio();
-        UpdateTyreScreechAudio();
     }
 
     private void UpdateTimers()
@@ -177,7 +168,6 @@ public class CarAudioManager : MonoBehaviour
 
         ApplySpatialBlend(engineSource);
         ApplySpatialBlend(gearShiftSource);
-        ApplySpatialBlend(tyreScreechSource);
     }
 
     private void ApplySpatialBlend(AudioSource src)
@@ -265,64 +255,6 @@ public class CarAudioManager : MonoBehaviour
         }
     }
 
-    /// <summary>
-    /// Dynamic tyre screech processing using the authentic tyre screech sound.
-    /// Evaluates lateral slip angles, longitudinal wheelspin/lockup, and high-G scrub.
-    /// Smooth volume scaling and pitch modulation for visceral acoustic feedback.
-    /// </summary>
-    private void UpdateTyreScreechAudio()
-    {
-        if (tyreScreechSource == null || tyreScreechClip == null) return;
-
-        float dt = Time.deltaTime;
-        float speedKmh = carController.SpeedKmh;
-        float maxSlip = carController.MaxTireSlip;
-
-        // Speed gating: tyre scrub requires ground contact velocity (> 4 km/h)
-        float speedFactor = Mathf.Clamp01((speedKmh - 4.0f) / 12.0f);
-
-        // Lateral / longitudinal slip intensity:
-        // Pacejka linear grip is up to ~0.06 rad (3.5°). Tyre scrub begins smoothly above ~0.07 rad (4°).
-        float slipFactor = Mathf.InverseLerp(0.07f, 0.22f, maxSlip);
-
-        // High lateral-G scrubbing in fast sweepers (> 1.8g)
-        float latGFactor = Mathf.Clamp01((Mathf.Abs(carController.LatG) - 1.8f) / 1.6f) * 0.7f;
-
-        // Hard braking lockup detection
-        float brakeLockFactor = 0f;
-        if (carController.Brake > 0.5f && speedKmh > 25f && maxSlip > 0.06f)
-        {
-            brakeLockFactor = Mathf.Clamp01((carController.Brake - 0.5f) / 0.4f) * 0.85f;
-        }
-
-        // Combine scrub triggers
-        float scrubIntensity = Mathf.Max(slipFactor, Mathf.Max(latGFactor, brakeLockFactor)) * speedFactor;
-
-        // Standing start burnout check: high throttle and wheelspin even at low forward speed
-        if (carController.Throttle > 0.7f && maxSlip > 0.20f && carController.EngineRpm > 5000f)
-        {
-            scrubIntensity = Mathf.Max(scrubIntensity, Mathf.Clamp01((maxSlip - 0.20f) / 0.30f) * 0.80f);
-        }
-
-        // Target volume: up to 0.80 volume for visceral audio feedback
-        float targetVol = Mathf.Lerp(0f, 0.80f, scrubIntensity);
-
-        // Fast attack (14.0/s) on traction loss, natural decay (5.0/s)
-        float volRate = targetVol > _smoothedTyreScreechVol ? 14.0f : 5.0f;
-        _smoothedTyreScreechVol = Mathf.MoveTowards(_smoothedTyreScreechVol, targetVol, volRate * dt);
-
-        tyreScreechSource.volume = _smoothedTyreScreechVol;
-
-        // Dynamic pitch modulation (0.94 to 1.12) based on scrub intensity
-        float targetPitch = Mathf.Lerp(0.94f, 1.12f, scrubIntensity);
-        tyreScreechSource.pitch = targetPitch;
-
-        if (_smoothedTyreScreechVol > 0.01f && !tyreScreechSource.isPlaying)
-        {
-            tyreScreechSource.Play();
-        }
-    }
-
     private void StartLoopingSource(AudioSource src, AudioClip clip, float initialVolume = 0.45f)
     {
         if (src == null || clip == null) return;
@@ -340,9 +272,9 @@ public class CarAudioManager : MonoBehaviour
     {
         engineSource      = SetupSource(engineSource,      "Engine_SF26", engineGroup, true);
         gearShiftSource   = SetupSource(gearShiftSource,   "GearShift",   sfxGroup,    false);
-        tyreScreechSource = SetupSource(tyreScreechSource, "TyreScreech", sfxGroup,    true);
 
         // Remove any obsolete legacy audio sources from previous versions
+        CleanObsoleteSource("TyreScreech");
         CleanObsoleteSource("Engine_SF26_Acceleration");
         CleanObsoleteSource("Engine_SF26_Deceleration");
         CleanObsoleteSource("Engine_SF26_Idle");

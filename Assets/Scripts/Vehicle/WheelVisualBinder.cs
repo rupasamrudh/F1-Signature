@@ -179,24 +179,33 @@ namespace F1Sim.Vehicle
             // Critically smooth forward speed to prevent 50Hz physics discrete velocity steps from jerking spin rate
             smoothForwardSpeed = Mathf.Lerp(smoothForwardSpeed, rawSpeedMs, 1f - Mathf.Exp(-25f * dt));
 
-            // Angular spin rate: v / r (rad/s) -> deg/s
-            float rawSpinStepDeg = (smoothForwardSpeed / tireRadius) * Mathf.Rad2Deg * dt;
+            // Angular spin rate per wheel from physically simulated independent rotational dynamics:
+            float wFL = controller != null ? controller.WheelOmegaFL : (smoothForwardSpeed / tireRadius);
+            float wFR = controller != null ? controller.WheelOmegaFR : (smoothForwardSpeed / tireRadius);
+            float wRL = controller != null ? controller.WheelOmegaRL : (smoothForwardSpeed / tireRadius);
+            float wRR = controller != null ? controller.WheelOmegaRR : (smoothForwardSpeed / tireRadius);
+
+            float rawSpinStepFL = wFL * Mathf.Rad2Deg * dt;
+            float rawSpinStepFR = wFR * Mathf.Rad2Deg * dt;
+            float rawSpinStepRL = wRL * Mathf.Rad2Deg * dt;
+            float rawSpinStepRR = wRR * Mathf.Rad2Deg * dt;
 
             // Anti-aliasing cap for high speeds:
             // At high speeds (>45 km/h), raw spin step can exceed the spoke symmetry Nyquist limit (~24°/frame at 60fps),
             // which causes stroboscopic wagon-wheel backwards jumping and visual vibration.
             // Capping the frame spin step guarantees silky, continuous forward blur rotation at any speed.
             const float kMaxFrameSpinDeg = 24.0f;
-            float spinStepDeg = Mathf.Clamp(rawSpinStepDeg, -kMaxFrameSpinDeg, kMaxFrameSpinDeg);
-
-            // Spin accumulation kept strictly in [0, 360) to eliminate 32-bit float truncation jitter
-            flSpinAngle = (flSpinAngle + spinStepDeg) % 360f;
+            flSpinAngle = (flSpinAngle + Mathf.Clamp(rawSpinStepFL, -kMaxFrameSpinDeg, kMaxFrameSpinDeg)) % 360f;
             if (flSpinAngle < 0f) flSpinAngle += 360f;
-            frSpinAngle = flSpinAngle;
 
-            rlSpinAngle = (rlSpinAngle + spinStepDeg) % 360f;
+            frSpinAngle = (frSpinAngle + Mathf.Clamp(rawSpinStepFR, -kMaxFrameSpinDeg, kMaxFrameSpinDeg)) % 360f;
+            if (frSpinAngle < 0f) frSpinAngle += 360f;
+
+            rlSpinAngle = (rlSpinAngle + Mathf.Clamp(rawSpinStepRL, -kMaxFrameSpinDeg, kMaxFrameSpinDeg)) % 360f;
             if (rlSpinAngle < 0f) rlSpinAngle += 360f;
-            rrSpinAngle = rlSpinAngle;
+
+            rrSpinAngle = (rrSpinAngle + Mathf.Clamp(rawSpinStepRR, -kMaxFrameSpinDeg, kMaxFrameSpinDeg)) % 360f;
+            if (rrSpinAngle < 0f) rrSpinAngle += 360f;
 
             // Target Ackermann steering angles (negative for Unity coordinate system: +Y up, turning right is positive yaw)
             float targetSteerFL = -controller.SteerAngleDegFL;

@@ -159,6 +159,10 @@ public class CarController : MonoBehaviour
     string lastSavePath = "";
     float csvBannerTimer = 0f;
 
+    readonly DiagnosticTelemetry diagTelemetry = new DiagnosticTelemetry();
+    string lastDiagSavePath = "";
+    float diagBannerTimer = 0f;
+
     public void ShowResetBanner(float duration = 5.0f)
     {
         resetBannerTimer = duration;
@@ -168,6 +172,7 @@ public class CarController : MonoBehaviour
     {
         Physics.queriesHitBackfaces = true;
         input = GetComponent<CarInput>();
+        if (input != null) input.DiagRecorder = diagTelemetry;
 
         // Ensure Vehicle Audio System is initialized on the vehicle hierarchy
         if (GetComponent<CarAudioManager>() == null)
@@ -386,6 +391,39 @@ public class CarController : MonoBehaviour
         if (chaseCam != null) chaseCam.SnapToTarget();
     }
 
+    public void StartDiagnosticRecording()
+    {
+        if (diagTelemetry.IsRecording) return;
+        string recId = $"diag_{DateTime.Now:yyyyMMdd_HHmmss}";
+        string diagRev = F1Sim.Build.BuildInfoLoader.GetDiagnosticRevision();
+        diagTelemetry.StartRecording(recId, diagRev);
+        UnityEngine.Debug.Log($"[DiagTelemetry] Recording started: {recId} ({diagRev})");
+    }
+
+    public void StopDiagnosticRecording()
+    {
+        if (!diagTelemetry.IsRecording) return;
+        diagTelemetry.StopRecording();
+        string path = System.IO.Path.Combine(Application.persistentDataPath, $"{diagTelemetry.RecordingId}.csv");
+        try
+        {
+            System.IO.File.WriteAllText(path, diagTelemetry.ExportCsv());
+            lastDiagSavePath = path;
+            diagBannerTimer = 4.0f;
+            UnityEngine.Debug.Log($"[DiagTelemetry] Saved {diagTelemetry.Count} rows (dropped={diagTelemetry.DroppedCount}) -> {path}");
+        }
+        catch (Exception e)
+        {
+            UnityEngine.Debug.LogWarning($"[DiagTelemetry] Save failed: {e.Message}");
+        }
+    }
+
+    public void ToggleDiagnosticRecording()
+    {
+        if (diagTelemetry.IsRecording) StopDiagnosticRecording();
+        else StartDiagnosticRecording();
+    }
+
     void SaveTelemetry()
     {
         if (telemetry == null || telemetry.Count == 0) return;
@@ -466,6 +504,14 @@ public class CarController : MonoBehaviour
 
             // Real 3D Physical Ground Height, Pitch, Roll & Ride Height for Ferrari SF-26
             ComputeGroundAlignment(model.X, model.Z, model.Yaw, out float targetY, out float targetPitchDeg, out float targetRollDeg, out isCarOverRoadOrKerb);
+
+            // Feed plane-relative corner ground height deviations into pure-C# suspension solver
+            float meanGroundY = 0.25f * (lastGroundFL + lastGroundFR + lastGroundRL + lastGroundRR);
+            model.SetWheelGroundHeights(
+                lastGroundFL - meanGroundY,
+                lastGroundFR - meanGroundY,
+                lastGroundRL - meanGroundY,
+                lastGroundRR - meanGroundY);
 
             // Set surface grip & rolling drag
             bool inPit = IsInPitCorridor(model.X, model.Z);
@@ -561,6 +607,11 @@ public class CarController : MonoBehaviour
             input != null ? input.RelDeg : 0f,
             input != null ? input.SteerTarget : 0f,
             input != null ? input.Steer : 0f);
+
+        if (diagTelemetry.IsRecording)
+        {
+            diagTelemetry.RecordPhysics(Time.realtimeSinceStartupAsDouble, Time.fixedDeltaTime, model);
+        }
 
         currYaw = model.Yaw;
 
@@ -1061,10 +1112,12 @@ public class CarController : MonoBehaviour
         }
 
         if (csvBannerTimer > 0f) csvBannerTimer -= dt;
+        if (diagBannerTimer > 0f) diagBannerTimer -= dt;
 
         var kb = Keyboard.current;
         if (kb != null)
         {
+            if (kb.f9Key.wasPressedThisFrame) ToggleDiagnosticRecording();
             if (kb.kKey.wasPressedThisFrame) SaveTelemetry();
             if (kb.rKey.wasPressedThisFrame) ResetCar();
             if (kb.tKey.wasPressedThisFrame) ResetToNearestTrack();
@@ -1287,10 +1340,21 @@ public class CarController : MonoBehaviour
             if (debugVisualRoot != null) debugVisualRoot.SetActive(isDebugActive);
         }
 
-        // Row 3: Teleport Prev/Next (Shown only when isDebugActive)
+        // Row 3: Mobile Steering Diagnostic Recording Toggle (always 1-tap accessible)
+        float rDiagY = r2Y + bH + bGap;
+        Rect rectDiag = new Rect(btnGridX, rDiagY, btnGridW, 28f);
+        bool isDiagRec = diagTelemetry.IsRecording;
+        Color diagColor = isDiagRec ? new Color(1f, 0.25f, 0.25f) : new Color(0.35f, 0.75f, 1f);
+        CarInput.DrawModernButton(rectDiag, isDiagRec ? "■ STOP DIAG" : "● REC DIAG", diagColor, isDiagRec);
+        if (GUI.Button(rectDiag, GUIContent.none, GUIStyle.none))
+        {
+            ToggleDiagnosticRecording();
+        }
+
+        // Row 4/5: Teleport & Legacy CSV Export (Shown only when isDebugActive)
         if (isDebugActive)
         {
-            float r3Y = r2Y + bH + bGap;
+            float r3Y = rDiagY + 34f;
             Rect rectTpPrev = new Rect(btnGridX, r3Y, bW, 28f);
             Rect rectTpNext = new Rect(btnGridX + bW + bGap, r3Y, bW, 28f);
             CarInput.DrawModernButton(rectTpPrev, "⏮ TP PREV", new Color(0.6f, 0.7f, 0.9f), false);
@@ -1306,7 +1370,7 @@ public class CarController : MonoBehaviour
                 TeleportToCorner(currentCornerTeleportIdx);
             }
 
-            // Row 4: CSV Telemetry Export
+            // Row 5: CSV Telemetry Export
             float r4Y = r3Y + 34f;
             Rect rectCsv = new Rect(btnGridX, r4Y, btnGridW, 28f);
             CarInput.DrawModernButton(rectCsv, "💾 CSV EXPORT [K]", new Color(0.2f, 0.9f, 0.5f), false);
@@ -1314,6 +1378,14 @@ public class CarController : MonoBehaviour
             {
                 SaveTelemetry();
             }
+        }
+
+        // Diagnostic CSV Save Banner
+        if (diagBannerTimer > 0f)
+        {
+            GUI.Box(new Rect(sw * 0.5f - 250f, 70f, 500f, 32f), GUIContent.none, boxStyle);
+            GUI.Label(new Rect(sw * 0.5f - 240f, 75f, 480f, 24f),
+                $"<color=#00E5FF><b>DIAG SAVED ({diagTelemetry.Count} rows) \u2192 {System.IO.Path.GetFileName(lastDiagSavePath)}</b></color>", labelStyle);
         }
 
         // CSV Save Banner

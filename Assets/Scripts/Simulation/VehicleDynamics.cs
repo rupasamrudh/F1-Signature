@@ -143,8 +143,47 @@
             public float initialBrakeFrontN;
             public float initialBrakeRearN;
             public float LastLongClampImpulse { get; private set; }
+            public bool SpinYawDampingActive { get; private set; }
             bool isBrakingActive;
             float tcActuated = 1.0f;
+            float lastFxBody;
+
+            // ── Phase 2B: Sprung-Mass Heave, Pitch, Roll & 4 Suspension Corners ──
+            // Body frame: +X forward, +Y left, +Z up; Pitch > 0 nose-up; Roll > 0 roll right.
+            public float Zcg, Vz;
+            public float Pitch, PitchRate;
+            public float Roll, RollRate;
+            public float Az, PitchAcc, RollAcc;
+            public float PitchDeg => Pitch * (180f / MathF.PI);
+            public float RollDeg  => Roll  * (180f / MathF.PI);
+
+            // Optional external vertical force / pitch moment / roll moment (zero by default)
+            public float extFz, extPitchMoment, extRollMoment;
+
+            // Phase 2C: Pure-C# 3D ground-height sampling (null = flat/manual array fallback)
+            public IGroundHeightProvider GroundHeightProvider;
+            readonly float[] _groundHeights     = new float[4];
+            readonly float[] _prevGroundHeights = new float[4];
+            readonly float[] _groundVelocities  = new float[4];
+            bool _hasGroundHistory;
+
+            public float GroundHeightFL => _groundHeights[0];
+            public float GroundHeightFR => _groundHeights[1];
+            public float GroundHeightRL => _groundHeights[2];
+            public float GroundHeightRR => _groundHeights[3];
+
+            public void SetWheelGroundHeights(float fl, float fr, float rl, float rr)
+            {
+                _groundHeights[0] = fl;
+                _groundHeights[1] = fr;
+                _groundHeights[2] = rl;
+                _groundHeights[3] = rr;
+            }
+
+            public readonly SuspensionCorner[] Suspension = new SuspensionCorner[4]
+            {
+                new SuspensionCorner(), new SuspensionCorner(), new SuspensionCorner(), new SuspensionCorner()
+            };
 
             public VehicleDynamics(CarParams p)
             {
@@ -154,6 +193,21 @@
                     Wheels[i].inertia = P.wheelInertia;
                     Wheels[i].radius  = P.tireRadius;
                 }
+                ConfigureSuspension();
+            }
+
+            void ConfigureSuspension()
+            {
+                const float g = 9.81f;
+                float L = MathF.Max(P.wheelbase, 0.1f);
+                float a = L * (1f - P.frontWeightFrac);
+                float b = L * P.frontWeightFrac;
+                float f0Front = 0.5f * P.mass * g * b / L;
+                float f0Rear  = 0.5f * P.mass * g * a / L;
+                Suspension[0].Configure(P.springRateFront, P.damperBumpFront, P.damperReboundFront, P.suspMaxCompression, P.suspMaxDroop, P.suspBumpStopStart, P.suspBumpStopStiff, f0Front);
+                Suspension[1].Configure(P.springRateFront, P.damperBumpFront, P.damperReboundFront, P.suspMaxCompression, P.suspMaxDroop, P.suspBumpStopStart, P.suspBumpStopStiff, f0Front);
+                Suspension[2].Configure(P.springRateRear,  P.damperBumpRear,  P.damperReboundRear,  P.suspMaxCompression, P.suspMaxDroop, P.suspBumpStopStart, P.suspBumpStopStiff, f0Rear);
+                Suspension[3].Configure(P.springRateRear,  P.damperBumpRear,  P.damperReboundRear,  P.suspMaxCompression, P.suspMaxDroop, P.suspBumpStopStart, P.suspBumpStopStiff, f0Rear);
             }
 
             /// <summary>
@@ -171,7 +225,10 @@
             public void Reset(float x = 0f, float z = 0f, float yaw = 0f)
             {
                 X = x; Z = z; Yaw = yaw;
-                Vx = 0f; Vy = 0f; R = 0f; Ax = 0f; ayBody = 0f; fyBodyReal = 0f;
+                Vx = 0f; Vy = 0f; R = 0f; Ax = 0f; ayBody = 0f; fyBodyReal = 0f; lastFxBody = 0f;
+                Zcg = 0f; Vz = 0f; Pitch = 0f; PitchRate = 0f; Roll = 0f; RollRate = 0f;
+                Az = 0f; PitchAcc = 0f; RollAcc = 0f;
+                extFz = 0f; extPitchMoment = 0f; extRollMoment = 0f;
                 steerAngle = 0f; finalSteerAngle = 0f; steerAngleFL = 0f; steerAngleFR = 0f; DeltaAssist = 0f;
                 MechanicalSteerLimit = P.maxSteerAngle;
                 FyFrontTotal = 0f; FyRearTotal = 0f;
@@ -194,8 +251,125 @@
                     w.inertia = P.wheelInertia;
                     w.radius  = P.tireRadius;
                 }
+                for (int i = 0; i < 4; i++)
+                {
+                    _groundHeights[i]     = 0f;
+                    _prevGroundHeights[i] = 0f;
+                    _groundVelocities[i]  = 0f;
+                }
+                _hasGroundHistory = false;
+                ConfigureSuspension();
                 PT.Reset();
                 Aero.Reset();
+            }
+
+            void UpdateGroundHeights(float dt, float a, float b, float twF, float twR)
+            {
+                if (GroundHeightProvider != null)
+                {
+                    float sinY = MathF.Sin(Yaw);
+                    float cosY = MathF.Cos(Yaw);
+                    // Body (+X forward, +Y left) -> World (+X right, +Z forward):
+                    // fwd = (sinY, cosY), left = (-cosY, sinY)
+                    _groundHeights[0] = GroundHeightProvider.SampleGroundHeight(0, X + a * sinY - twF * cosY, Z + a * cosY + twF * sinY);
+                    _groundHeights[1] = GroundHeightProvider.SampleGroundHeight(1, X + a * sinY + twF * cosY, Z + a * cosY - twF * sinY);
+                    _groundHeights[2] = GroundHeightProvider.SampleGroundHeight(2, X - b * sinY - twR * cosY, Z - b * cosY + twR * sinY);
+                    _groundHeights[3] = GroundHeightProvider.SampleGroundHeight(3, X - b * sinY + twR * cosY, Z - b * cosY - twR * sinY);
+                }
+
+                if (!_hasGroundHistory)
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        _prevGroundHeights[i] = _groundHeights[i];
+                        _groundVelocities[i]  = 0f;
+                    }
+                    _hasGroundHistory = true;
+                    return;
+                }
+
+                if (dt > 1e-7f)
+                {
+                    float alphaG = 1f - MathF.Exp(-60f * dt);
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float vRaw = (_groundHeights[i] - _prevGroundHeights[i]) / dt;
+                        _groundVelocities[i] += (vRaw - _groundVelocities[i]) * alphaG;
+                    }
+                }
+            }
+
+            void StepSuspension(float dt, float fzFAero, float fzRAero, float cosPitch, float a, float b, float twF, float twR)
+            {
+                const float g = 9.81f;
+                UpdateGroundHeights(dt, a, b, twF, twR);
+
+                int nSub = Math.Max(1, (int)MathF.Ceiling(dt * 720f));
+                float h = dt / nSub;
+
+                float invM   = 1f / MathF.Max(P.mass, 1f);
+                float invIyy = 1f / MathF.Max(P.pitchInertia, 10f);
+                float invIxx = 1f / MathF.Max(P.rollInertia, 10f);
+
+                // Generalized external forces on sprung CG:
+                // Gravity normal (-M*g*cos(pitch)), aero downforce (-fF at +a, -fR at -b),
+                // and inertial horizontal acceleration coupling (+M*ax*h_cg pitch, +M*ay*h_cg roll).
+                float fzExt = -P.mass * g * cosPitch - (fzFAero + fzRAero) + extFz;
+                float myExt = -a * fzFAero + b * fzRAero + lastFxBody * P.cgHeight + extPitchMoment;
+                float mxExt = fyBodyReal * P.cgHeight + extRollMoment;
+
+                void EvalAcc(float interpAlpha, out float azOut, out float pitchAccOut, out float rollAccOut)
+                {
+                    float g0 = _prevGroundHeights[0] + (_groundHeights[0] - _prevGroundHeights[0]) * interpAlpha;
+                    float g1 = _prevGroundHeights[1] + (_groundHeights[1] - _prevGroundHeights[1]) * interpAlpha;
+                    float g2 = _prevGroundHeights[2] + (_groundHeights[2] - _prevGroundHeights[2]) * interpAlpha;
+                    float g3 = _prevGroundHeights[3] + (_groundHeights[3] - _prevGroundHeights[3]) * interpAlpha;
+
+                    Suspension[0].Evaluate(Zcg + a * Pitch + twF * Roll, Vz + a * PitchRate + twF * RollRate, g0, _groundVelocities[0]);
+                    Suspension[1].Evaluate(Zcg + a * Pitch - twF * Roll, Vz + a * PitchRate - twF * RollRate, g1, _groundVelocities[1]);
+                    Suspension[2].Evaluate(Zcg - b * Pitch + twR * Roll, Vz - b * PitchRate + twR * RollRate, g2, _groundVelocities[2]);
+                    Suspension[3].Evaluate(Zcg - b * Pitch - twR * Roll, Vz - b * PitchRate - twR * RollRate, g3, _groundVelocities[3]);
+
+                    AntiRollBar.ApplyAxle(Suspension[0], Suspension[1], P.arbStiffnessFront);
+                    AntiRollBar.ApplyAxle(Suspension[2], Suspension[3], P.arbStiffnessRear);
+
+                    float c0 = Suspension[0].TotalForce;
+                    float c1 = Suspension[1].TotalForce;
+                    float c2 = Suspension[2].TotalForce;
+                    float c3 = Suspension[3].TotalForce;
+
+                    azOut       = (c0 + c1 + c2 + c3 + fzExt) * invM;
+                    pitchAccOut = (a * (c0 + c1) - b * (c2 + c3) + myExt) * invIyy;
+                    rollAccOut  = (twF * (c0 - c1) + twR * (c2 - c3) + mxExt) * invIxx;
+                }
+
+                // Second-order symplectic Velocity-Verlet substepping (exact O(h^2) conservative
+                // shadow Hamiltonian for undamped modes and time-centered damper integration).
+                EvalAcc(0f, out float az, out float pAcc, out float rAcc);
+                float halfH = 0.5f * h;
+
+                for (int sub = 0; sub < nSub; sub++)
+                {
+                    Vz        += az   * halfH;
+                    PitchRate += pAcc * halfH;
+                    RollRate  += rAcc * halfH;
+
+                    Zcg   += Vz        * h;
+                    Pitch += PitchRate * h;
+                    Roll  += RollRate  * h;
+
+                    EvalAcc((sub + 1f) / nSub, out az, out pAcc, out rAcc);
+
+                    Vz        += az   * halfH;
+                    PitchRate += pAcc * halfH;
+                    RollRate  += rAcc * halfH;
+                }
+
+                // Finalize corner damper & ARB forces synchronized with final velocities and current ground heights
+                EvalAcc(1f, out Az, out PitchAcc, out RollAcc);
+
+                for (int i = 0; i < 4; i++)
+                    _prevGroundHeights[i] = _groundHeights[i];
             }
 
             public void Step(float dt, float steer, float throttle, float brake)
@@ -246,81 +420,17 @@
                 DownforceF = fzFAero;
                 DownforceR = fzRAero;
 
-                // ── Per-wheel vertical loads ───────────────────────────────────────
-                // Scale normal static load by cos(pitch)
-                // TODO: crest/dip load changes (d^2z/ds^2 * Vx^2) placeholder
+                // ── Phase 2B: Dynamic Sprung-Mass Suspension & Normal Load Solve ──
+                // Replaces the Phase 1 rigid-chassis algebraic load transfer calculation.
+                // Gravity and aero act solely on chassis heave/pitch; wheel normal loads
+                // equal nonnegative upward corner transmission forces Fz[i] = max(0, Fsusp[i]).
                 float cosPitch = MathF.Cos(trackPitchRad);
-                float fzFStatic = P.mass * g * b / L * cosPitch;
-                float fzRStatic = P.mass * g * a / L * cosPitch;
+                StepSuspension(dt, fzFAero, fzRAero, cosPitch, a, b, twF, twR);
 
-                // Longitudinal load transfer (pitch)
-                float fzLongTransfer = P.mass * Ax * P.cgHeight / L;
-
-                // Lateral load transfer (roll), split front/rear by roll stiffness fraction
-                float fzLatTotal     = P.mass * ayBody * P.cgHeight;
-                float fzLatFront     = fzLatTotal * P.rollStiffnessFront / P.trackWidthF;
-                float fzLatRear      = fzLatTotal * (1f - P.rollStiffnessFront) / P.trackWidthR;
-
-                // Compose axle loads (conserving total axle vertical force)
-                float fzFAxleTotal = MathF.Max(0f, fzFStatic + fzFAero - fzLongTransfer);
-                float fzRAxleTotal = MathF.Max(0f, fzRStatic + fzRAero + fzLongTransfer);
-
-                // Bilateral axle load conservation with progressive unloading down to minWheelLoad (0 N)
-                float minL = MathF.Max(0f, P.minWheelLoad);
-
-                // Front axle:
-                if (fzFAxleTotal <= minL * 2f)
-                {
-                    FzFL = fzFAxleTotal * 0.5f;
-                    FzFR = fzFAxleTotal * 0.5f;
-                }
-                else
-                {
-                    float rawFL = fzFAxleTotal * 0.5f - fzLatFront;
-                    float rawFR = fzFAxleTotal * 0.5f + fzLatFront;
-                    if (rawFL <= minL)
-                    {
-                        FzFL = minL;
-                        FzFR = fzFAxleTotal - minL;
-                    }
-                    else if (rawFR <= minL)
-                    {
-                        FzFR = minL;
-                        FzFL = fzFAxleTotal - minL;
-                    }
-                    else
-                    {
-                        FzFL = rawFL;
-                        FzFR = rawFR;
-                    }
-                }
-
-                // Rear axle:
-                if (fzRAxleTotal <= minL * 2f)
-                {
-                    FzRL = fzRAxleTotal * 0.5f;
-                    FzRR = fzRAxleTotal * 0.5f;
-                }
-                else
-                {
-                    float rawRL = fzRAxleTotal * 0.5f - fzLatRear;
-                    float rawRR = fzRAxleTotal * 0.5f + fzLatRear;
-                    if (rawRL <= minL)
-                    {
-                        FzRL = minL;
-                        FzRR = fzRAxleTotal - minL;
-                    }
-                    else if (rawRR <= minL)
-                    {
-                        FzRR = minL;
-                        FzRL = fzRAxleTotal - minL;
-                    }
-                    else
-                    {
-                        FzRL = rawRL;
-                        FzRR = rawRR;
-                    }
-                }
+                FzFL = Suspension[0].TotalForce;
+                FzFR = Suspension[1].TotalForce;
+                FzRL = Suspension[2].TotalForce;
+                FzRR = Suspension[3].TotalForce;
 
                 // ── Friction coefficients per wheel (405mm wide rear tires receive mechanical grip advantage) ───
                 float muFL = TireModel.Mu(P, FzFL) * surfaceGripFL;
@@ -894,6 +1004,7 @@
 
                 float fxBody = fxBodyFL + fxBodyFR + fxRL + fxRR - drag - rolling + fGravLong;
                 float fyBody = fyBodyFL + fyBodyFR + fyRL + fyRR;
+                lastFxBody = fxBody;
 
                 // Yaw moment: front axle force × a, rear axle force × (-b)
                 // Lateral moment arm: left wheels +twF/twR, right wheels -twF/twR
@@ -921,7 +1032,9 @@
                 ayBody     = fyBody / P.mass;
 
                 // Spin recovery yaw damping (disabled when turning with DRS open so car slides away)
-                if (MathF.Abs(beta) > P.spinBetaThreshold && drsTurnSeverity < 0.2f)
+                bool spinDampActive = MathF.Abs(beta) > P.spinBetaThreshold && drsTurnSeverity < 0.2f;
+                SpinYawDampingActive = spinDampActive;
+                if (spinDampActive)
                     mz -= P.spinYawDamping * R;
 
                 // ── Euler integration ────────────────────────────────────────────

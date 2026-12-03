@@ -72,6 +72,14 @@ public class CarInput : MonoBehaviour
     public float SteerTarget => steerTarget;
     public bool  IsCalibrated => calibrated;
 
+    // Phase 2E.2 Diagnostic Telemetry Exposures (read-only)
+    public float RawAccX => lastAcc.x;
+    public float RawAccY => lastAcc.y;
+    public float FilteredGravX => gravXY.x;
+    public float FilteredGravY => gravXY.y;
+    public bool  AutoCenterActive { get; private set; }
+    internal F1Sim.Simulation.DiagnosticTelemetry DiagRecorder;
+
     // Button Rects and hit detection state
     private Rect rectMode;
     private Rect rectCalibrate;
@@ -573,20 +581,31 @@ public class CarInput : MonoBehaviour
                         autoCenterTimer += dt;
                         if (autoCenterTimer >= 1.0f)
                         {
+                            AutoCenterActive = true;
                             offsetDeg = Mathf.MoveTowards(offsetDeg, rollDeg, autoCenterRate * dt);
                             relDeg = -Mathf.DeltaAngle(offsetDeg, rollDeg) * (invertTilt ? -1f : 1f);
+                        }
+                        else
+                        {
+                            AutoCenterActive = false;
                         }
                     }
                     else
                     {
                         autoCenterTimer = 0f;
+                        AutoCenterActive = false;
                     }
+                }
+                else
+                {
+                    AutoCenterActive = false;
                 }
             }
             else
             {
                 validContinuousTimer = 0f;
                 autoCenterTimer = 0f;
+                AutoCenterActive = false;
                 relDeg = Mathf.MoveTowards(relDeg, 0f, 120f * dt);
             }
 
@@ -623,6 +642,24 @@ public class CarInput : MonoBehaviour
         Steer    = Mathf.Lerp(Steer,    steerTarget, 1f - Mathf.Exp(-steerSmoothing * dt));
         Throttle = Mathf.MoveTowards(Throttle, thrTarget, (thrTarget > Throttle ? 4f : 8f) * dt);
         Brake    = Mathf.MoveTowards(Brake,    brkTarget, (brkTarget > Brake    ? 6f : 10f) * dt);
+
+        if (DiagRecorder != null && DiagRecorder.IsRecording)
+        {
+            DiagRecorder.RecordInput(
+                Time.realtimeSinceStartupAsDouble,
+                dt,
+                lastAcc.x,
+                lastAcc.y,
+                gravXY.x,
+                gravXY.y,
+                rollDeg,
+                offsetDeg,
+                relDeg,
+                steerTarget,
+                Steer,
+                AutoCenterActive,
+                controlMode == ControlMode.Tilt ? (byte)0 : (byte)1);
+        }
     }
 
     void OnGUI()

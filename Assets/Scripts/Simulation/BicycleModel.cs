@@ -6,7 +6,7 @@ namespace F1Sim.Simulation
     public class CarParams
     {
         // ── Parameter versioning ───────────────────────────────────────────
-        public const int CURRENT_VERSION = 13;
+        public const int CURRENT_VERSION = 15;
         public int paramsVersion;
 
         // ── Chassis (2026-style: 768 kg, 3.4 m wheelbase) ─────────────────
@@ -15,6 +15,27 @@ namespace F1Sim.Simulation
         public float frontWeightFrac = 0.455f;
         public float cgHeight        = 0.28f;
         public float yawInertia      = 2800f;   // tuned M2 stabilisation: 0.10-0.25s yaw rise time, overshoot < 25%
+        // Estimated from mass/geometry & yawInertia:
+        //   rollInertia  ~ (1/12)*768*(1.60^2 + 0.80^2) + outrigger mass = 220 kg*m^2
+        //   pitchInertia ~ yawInertia - rollInertia (thin planar chassis Izz ≈ Iyy + Ixx) = 2600 kg*m^2
+        public float pitchInertia    = 2600f;   // kg*m^2
+        public float rollInertia     = 220f;    // kg*m^2
+
+        // ── Suspension (Phase 2B: 4-corner spring-damper, no ARBs yet) ─────
+        public float springRateFront    = 180000f; // N/m front wheel rate (~4.7 Hz heave, ~55.3% front roll share)
+        public float springRateRear     = 155000f; // N/m rear wheel rate
+        public float damperBumpFront    = 4500f;   // N*s/m front compression damping
+        public float damperReboundFront = 8000f;   // N*s/m front rebound damping
+        public float damperBumpRear     = 4200f;   // N*s/m rear compression damping
+        public float damperReboundRear  = 7600f;   // N*s/m rear rebound damping
+        public float suspMaxCompression = 0.045f;  // m maximum compression travel from static ride height
+        public float suspMaxDroop       = 0.035f;  // m maximum extension/droop travel from static ride height
+        public float suspBumpStopStart  = 0.032f;  // m compression stroke where progressive bump stop engages
+        public float suspBumpStopStiff  = 4.0e7f;  // N/m^2 quadratic progressive bump-stop stiffness
+        // Phase 2C Anti-Roll Bars: initial tuning parameters (not measured real-car data)
+        // Front: 45,000 N/m -> +115.2 kN*m/rad roll stiffness; Rear: 35,000 N/m -> +84.1 kN*m/rad (~56% front share)
+        public float arbStiffnessFront  = 45000f;  // N/m vertical force per m of FL-FR stroke difference
+        public float arbStiffnessRear   = 35000f;  // N/m vertical force per m of RL-RR stroke difference
         public float maxSteerAngle   = 0.28f;   // rad (~16.0 deg) realistic F1 mechanical steering lock for hairpins
         public float steerFalloffSpeed = 30f;   // m/s, legacy speed falloff
 

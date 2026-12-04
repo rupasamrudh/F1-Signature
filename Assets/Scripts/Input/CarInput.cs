@@ -6,7 +6,7 @@ public class CarInput : MonoBehaviour
     public float Steer, Throttle, Brake; // Steer: +1 = right
 
     [Header("Version")]
-    public const int CURRENT_INPUT_VERSION = 17;
+    public const int CURRENT_INPUT_VERSION = 18;
     public int inputParamsVersion;
 
     public enum ControlMode { Tilt, Touch }
@@ -18,8 +18,8 @@ public class CarInput : MonoBehaviour
     public bool useTilt = true;
     public float maxTiltDeg = 90.0f;       // Physical device roll for full lock (stable baseline: 90 deg full phone tilt)
     public float deadzoneDeg = 4.5f;       // Stable deadzone preventing resting sensor noise/drift (4.5 deg baseline)
-    public float steerSmoothing = 20.0f;   // Direct yet smooth steering rack interpolation rate (s^-1)
-    public float tiltFilter = 22.0f;       // Accelerometer low-pass filter rate (s^-1)
+    public float steerSmoothing = 120.0f;  // Low-latency steering output filter rate (s^-1)
+    public float tiltFilter = 45.0f;       // 3-axis accelerometer low-pass filter rate (s^-1, <50ms total latency)
     public float minPlaneG = 0.08f;
     public float steerExpo = 1.40f;        // Progressive response curve: gentle near center, full lock reachable
     public bool invertTilt = false;
@@ -57,11 +57,11 @@ public class CarInput : MonoBehaviour
 
     // State
     Vector3 lastAcc;
-    Vector2 gravXY;
+    Vector3 gravXYZ;
     bool tiltSeeded, calibrated;
     bool isTiltValid;
     float validContinuousTimer;
-    float rollDeg, offsetDeg, relDeg, calibrateAt, steerTarget;
+    float rawBankDeg, rollDeg, offsetDeg, relDeg, calibrateAt, steerTarget;
     float autoCenterTimer;
     Rect brakeZone, throttleZone;
 
@@ -72,13 +72,45 @@ public class CarInput : MonoBehaviour
     public float SteerTarget => steerTarget;
     public bool  IsCalibrated => calibrated;
 
-    // Phase 2E.2 Diagnostic Telemetry Exposures (read-only)
+    // Phase 2E.2 / 2E.2.2 Diagnostic Telemetry Exposures (read-only)
     public float RawAccX => lastAcc.x;
     public float RawAccY => lastAcc.y;
-    public float FilteredGravX => gravXY.x;
-    public float FilteredGravY => gravXY.y;
+    public float RawAccZ => lastAcc.z;
+    public float FilteredGravX => gravXYZ.x;
+    public float FilteredGravY => gravXYZ.y;
+    public float FilteredGravZ => gravXYZ.z;
+    public float RawBankDeg => rawBankDeg;
+    public float RawThrottle { get; private set; }
+    public float RawBrake { get; private set; }
+    public bool  ThrottlePressed { get; private set; }
+    public float ThrottleTouchX { get; private set; }
+    public float ThrottleTouchY { get; private set; }
+    public bool  BrakePressed { get; private set; }
+    public float BrakeTouchX { get; private set; }
+    public float BrakeTouchY { get; private set; }
     public bool  AutoCenterActive { get; private set; }
     internal F1Sim.Simulation.DiagnosticTelemetry DiagRecorder;
+
+    public F1Sim.Simulation.InputParamsSnapshot GetInputParamsSnapshot()
+    {
+        return new F1Sim.Simulation.InputParamsSnapshot
+        {
+            MaxTiltDeg             = maxTiltDeg,
+            DeadzoneDeg            = deadzoneDeg,
+            SteerExpo              = steerExpo,
+            UseSpeedSensitiveLock  = useSpeedSensitiveLock,
+            SpeedLockMinMultiplier = speedLockMinMultiplier,
+            SpeedLockMaxKmh        = speedLockMaxKmh,
+            TiltFilter             = tiltFilter,
+            SteerSmoothing         = steerSmoothing,
+            AutoCenter             = autoCenter,
+            AutoCenterRate         = autoCenterRate,
+            AutoCenterWindowDeg    = autoCenterWindowDeg,
+            SensitivitySlider      = sensitivitySlider,
+            InvertTilt             = invertTilt,
+            ControlMode            = controlMode == ControlMode.Tilt ? "Tilt" : "Touch"
+        };
+    }
 
     // Button Rects and hit detection state
     private Rect rectMode;
@@ -143,8 +175,8 @@ public class CarInput : MonoBehaviour
 
             deadzoneDeg = 4.5f;
             UpdateMaxTiltFromSlider();
-            steerSmoothing = 20.0f;
-            tiltFilter = 22.0f;
+            steerSmoothing = 120.0f;
+            tiltFilter = 45.0f;
             useSpeedSensitiveLock = false;
             speedLockMinMultiplier = 1.0f;
             speedLockMaxKmh = 320f;
@@ -406,6 +438,12 @@ public class CarInput : MonoBehaviour
         float thrTarget = 0f, brkTarget = 0f;
         isTouchSteeringLeft = false;
         isTouchSteeringRight = false;
+        ThrottlePressed = false;
+        BrakePressed = false;
+        ThrottleTouchX = -1f;
+        ThrottleTouchY = -1f;
+        BrakeTouchX = -1f;
+        BrakeTouchY = -1f;
 
         // Process Touchscreen touches
         // FULL MULTI-TOUCH SUPPORT:
@@ -449,8 +487,20 @@ public class CarInput : MonoBehaviour
                 bool inThrottle = throttleZone.Contains(p);
                 bool inBrake    = brakeZone.Contains(p);
 
-                if (inThrottle) thrTarget = 1f;
-                if (inBrake)    brkTarget = 1f;
+                if (inThrottle)
+                {
+                    thrTarget = 1f;
+                    ThrottlePressed = true;
+                    ThrottleTouchX = p.x;
+                    ThrottleTouchY = p.y;
+                }
+                if (inBrake)
+                {
+                    brkTarget = 1f;
+                    BrakePressed = true;
+                    BrakeTouchX = p.x;
+                    BrakeTouchY = p.y;
+                }
 
                 // Touch steering: any touch NOT on a pedal zone or tactical button counts as a steer touch
                 if (controlMode == ControlMode.Touch && !inThrottle && !inBrake)
@@ -488,8 +538,20 @@ public class CarInput : MonoBehaviour
                 {
                     bool inThrottleMouse = throttleZone.Contains(mp);
                     bool inBrakeMouse    = brakeZone.Contains(mp);
-                    if (inThrottleMouse) thrTarget = 1f;
-                    if (inBrakeMouse)    brkTarget = 1f;
+                    if (inThrottleMouse)
+                    {
+                        thrTarget = 1f;
+                        ThrottlePressed = true;
+                        ThrottleTouchX = mp.x;
+                        ThrottleTouchY = mp.y;
+                    }
+                    if (inBrakeMouse)
+                    {
+                        brkTarget = 1f;
+                        BrakePressed = true;
+                        BrakeTouchX = mp.x;
+                        BrakeTouchY = mp.y;
+                    }
 
                     if (controlMode == ControlMode.Touch && !inThrottleMouse && !inBrakeMouse)
                     {
@@ -529,31 +591,32 @@ public class CarInput : MonoBehaviour
             steerTarget = Mathf.Sign(touchSteerCurrent) * sNorm * speedMult;
         }
 
-        // ── Tilt Steering Mode (Real Racing 3 Tilt A/B) ──────────────────
+        // ── Tilt Steering Mode (3-Axis Posture-Independent Bank Angle) ────
         var acc = Accelerometer.current;
         if (acc != null)
         {
             Vector3 a = acc.acceleration.ReadValue();
             lastAcc = a;
-            Vector2 g2 = new Vector2(a.x, a.y);
+            F1Sim.Simulation.TiltInputMath.TryComputeBankDeg(a.x, a.y, a.z, minPlaneG, out rawBankDeg);
 
-            // Low-pass filter the gravity vector
+            // Low-pass filter the full 3-axis gravity vector
             if (!tiltSeeded)
             {
-                gravXY = g2;
+                gravXYZ = a;
                 tiltSeeded = true;
             }
             else
             {
-                gravXY = Vector2.Lerp(gravXY, g2, 1f - Mathf.Exp(-tiltFilter * dt));
+                gravXYZ = Vector3.Lerp(gravXYZ, a, 1f - Mathf.Exp(-tiltFilter * dt));
             }
 
-            // Check if tilt reading is valid
-            isTiltValid = gravXY.magnitude >= minPlaneG;
+            // Compute posture-independent sideways bank angle from full 3-axis magnitude |g|
+            isTiltValid = F1Sim.Simulation.TiltInputMath.TryComputeBankDeg(
+                gravXYZ.x, gravXYZ.y, gravXYZ.z, minPlaneG, out float bankDeg);
 
             if (isTiltValid)
             {
-                rollDeg = Mathf.Atan2(gravXY.x, gravXY.y) * Mathf.Rad2Deg;
+                rollDeg = bankDeg;
                 validContinuousTimer += dt;
 
                 // Auto-calibrate only once the reading has been valid continuously for 1 second
@@ -611,20 +674,8 @@ public class CarInput : MonoBehaviour
 
             if (controlMode == ControlMode.Tilt && useTilt && calibrated)
             {
-                float absRel = Mathf.Abs(relDeg);
-                if (absRel <= deadzoneDeg)
-                {
-                    steerTarget = 0f;
-                }
-                else
-                {
-                    float span = Mathf.Max(0.001f, maxTiltDeg - deadzoneDeg);
-                    float sLinear = Mathf.Clamp01((absRel - deadzoneDeg) / span);
-                    float sNorm = steerExpo != 1f ? Mathf.Pow(sLinear, steerExpo) : sLinear;
-                    float sDir = Mathf.Sign(relDeg);
-
-                    steerTarget = sDir * sNorm * speedMult;
-                }
+                steerTarget = F1Sim.Simulation.TiltInputMath.MapBankToSteerTarget(
+                    relDeg, deadzoneDeg, maxTiltDeg, steerExpo, speedMult);
             }
         }
 
@@ -638,6 +689,9 @@ public class CarInput : MonoBehaviour
             if (kb.sKey.isPressed) brkTarget = 1f;
         }
 
+        RawThrottle = thrTarget;
+        RawBrake    = brkTarget;
+
         // Smooth output to vehicle steering rack
         Steer    = Mathf.Lerp(Steer,    steerTarget, 1f - Mathf.Exp(-steerSmoothing * dt));
         Throttle = Mathf.MoveTowards(Throttle, thrTarget, (thrTarget > Throttle ? 4f : 8f) * dt);
@@ -650,15 +704,26 @@ public class CarInput : MonoBehaviour
                 dt,
                 lastAcc.x,
                 lastAcc.y,
-                gravXY.x,
-                gravXY.y,
+                lastAcc.z,
+                gravXYZ.x,
+                gravXYZ.y,
+                gravXYZ.z,
+                rawBankDeg,
                 rollDeg,
                 offsetDeg,
                 relDeg,
                 steerTarget,
                 Steer,
                 AutoCenterActive,
-                controlMode == ControlMode.Tilt ? (byte)0 : (byte)1);
+                controlMode == ControlMode.Tilt ? (byte)0 : (byte)1,
+                ThrottlePressed,
+                ThrottleTouchX,
+                ThrottleTouchY,
+                BrakePressed,
+                BrakeTouchX,
+                BrakeTouchY,
+                RawThrottle,
+                RawBrake);
         }
     }
 
@@ -740,12 +805,12 @@ public class CarInput : MonoBehaviour
             {
                 string stateText = isTiltValid ? "VALID" : "TILT INVALID";
                 string calibText = calibrated ? "" : $"  HOLD LEVEL... {Mathf.Max(0f, calibrateAt - Time.time):0.0}s";
-                float rawRoll = Mathf.Atan2(lastAcc.x, lastAcc.y) * Mathf.Rad2Deg;
+                float rawRoll = rawBankDeg;
                 float steerWheelDeg = Steer * 90f; // F1 steering wheel angle (-90 to +90 deg max)
                 GUI.Label(new Rect(8f, hudY, 620f, 65f),
                     $"[TILT DIAG] RawRoll: {rawRoll:+0.0;-0.0}° | FilteredRoll: {rollDeg:+0.0;-0.0}° | CalibRelTilt: {relDeg:+0.0;-0.0}° (Deadzone: {deadzoneDeg:0.0}°)\n" +
                     $"NormTarget: {steerTarget:+0.000;-0.000} | FinalSteer: {Steer:+0.000;-0.000} (Wheel: {steerWheelDeg:+0.0;-0.0}°) | MaxTilt: {maxTiltDeg:0.0}° [{stateText}]{calibText}\n" +
-                    $"AccRaw: ({lastAcc.x:+0.00;-0.00}, {lastAcc.y:+0.00;-0.00}, {lastAcc.z:+0.00;-0.00}) | GravXY: {gravXY.magnitude:0.00}g | SensSlider: {sensitivitySlider:0}");
+                    $"AccRaw: ({lastAcc.x:+0.00;-0.00}, {lastAcc.y:+0.00;-0.00}, {lastAcc.z:+0.00;-0.00}) | Grav3D: {gravXYZ.magnitude:0.00}g | SensSlider: {sensitivitySlider:0}");
             }
             else
             {

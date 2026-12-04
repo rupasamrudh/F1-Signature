@@ -396,8 +396,18 @@ public class CarController : MonoBehaviour
         if (diagTelemetry.IsRecording) return;
         string recId = $"diag_{DateTime.Now:yyyyMMdd_HHmmss}";
         string diagRev = F1Sim.Build.BuildInfoLoader.GetDiagnosticRevision();
-        diagTelemetry.StartRecording(recId, diagRev);
+        string gitHash = F1Sim.Build.BuildInfoLoader.GitHash;
+        var inputSnap = input != null ? input.GetInputParamsSnapshot() : default;
+        diagTelemetry.StartRecording(recId, diagRev, gitHash, inputSnap);
         UnityEngine.Debug.Log($"[DiagTelemetry] Recording started: {recId} ({diagRev})");
+    }
+
+    public void RecordDiagnosticMark()
+    {
+        if (!diagTelemetry.IsRecording) return;
+        diagTelemetry.RecordMark(Time.realtimeSinceStartupAsDouble);
+        diagBannerTimer = 1.5f;
+        lastDiagSavePath = "MARK_LOGGED";
     }
 
     public void StopDiagnosticRecording()
@@ -431,7 +441,8 @@ public class CarController : MonoBehaviour
         string path = System.IO.Path.Combine(Application.persistentDataPath, $"telemetry_{ts}.csv");
         try
         {
-            System.IO.File.WriteAllText(path, telemetry.ToCsv(config));
+            var inputSnap = input != null ? input.GetInputParamsSnapshot() : (InputParamsSnapshot?)null;
+            System.IO.File.WriteAllText(path, telemetry.ToCsv(config, inputSnap, F1Sim.Build.BuildInfoLoader.GitHash));
             lastSavePath = path;
             csvBannerTimer = 4.0f;
             UnityEngine.Debug.Log($"[Telemetry] Saved {telemetry.Count} frames → {path}");
@@ -491,6 +502,8 @@ public class CarController : MonoBehaviour
 
         // ── 3D Track Query for Wheel Surfaces & Gravity Pitch ─────────────
         float carS = 0f;
+        float carLatOffset = 0f;
+        byte carSurfaceCode = 0; // 0=Asphalt, 1=Kerb, 2=Gravel, 3=Grass, 4=Pitlane
         float tangentHeading = 0f;
         bool allWheelsOff = false;
 
@@ -499,6 +512,7 @@ public class CarController : MonoBehaviour
             var qCar = spline.Query(model.X, model.Z, carSplineIndex);
             carSplineIndex = qCar.nearestIndex;
             carS = qCar.s;
+            carLatOffset = qCar.lateralOffset;
             tangentHeading = qCar.headingRad;
             model.trackPitchRad = Mathf.Atan(qCar.slope);
 
@@ -515,6 +529,19 @@ public class CarController : MonoBehaviour
 
             // Set surface grip & rolling drag
             bool inPit = IsInPitCorridor(model.X, model.Z);
+            if (inPit) carSurfaceCode = 4;
+            else if (isCarOverRoadOrKerb) carSurfaceCode = 0;
+            else
+            {
+                carSurfaceCode = qCar.surface switch
+                {
+                    SurfaceType.Asphalt => 0,
+                    SurfaceType.Kerb    => 1,
+                    SurfaceType.Gravel  => 2,
+                    SurfaceType.Grass   => 3,
+                    _                   => 0
+                };
+            }
             if (inPit || isCarOverRoadOrKerb)
             {
                 (model.surfaceGripFL, model.surfaceDragFL) = (asphaltGrip, asphaltDrag);
@@ -610,7 +637,7 @@ public class CarController : MonoBehaviour
 
         if (diagTelemetry.IsRecording)
         {
-            diagTelemetry.RecordPhysics(Time.realtimeSinceStartupAsDouble, Time.fixedDeltaTime, model);
+            diagTelemetry.RecordPhysics(Time.realtimeSinceStartupAsDouble, Time.fixedDeltaTime, model, carS, carLatOffset, carSurfaceCode);
         }
 
         currYaw = model.Yaw;
@@ -1118,6 +1145,7 @@ public class CarController : MonoBehaviour
         if (kb != null)
         {
             if (kb.f9Key.wasPressedThisFrame) ToggleDiagnosticRecording();
+            if (kb.mKey.wasPressedThisFrame) RecordDiagnosticMark();
             if (kb.kKey.wasPressedThisFrame) SaveTelemetry();
             if (kb.rKey.wasPressedThisFrame) ResetCar();
             if (kb.tKey.wasPressedThisFrame) ResetToNearestTrack();
@@ -1340,15 +1368,33 @@ public class CarController : MonoBehaviour
             if (debugVisualRoot != null) debugVisualRoot.SetActive(isDebugActive);
         }
 
-        // Row 3: Mobile Steering Diagnostic Recording Toggle (always 1-tap accessible)
+        // Row 3: Mobile Steering Diagnostic Recording Toggle + MARK button (always 1-tap accessible)
         float rDiagY = r2Y + bH + bGap;
-        Rect rectDiag = new Rect(btnGridX, rDiagY, btnGridW, 28f);
         bool isDiagRec = diagTelemetry.IsRecording;
         Color diagColor = isDiagRec ? new Color(1f, 0.25f, 0.25f) : new Color(0.35f, 0.75f, 1f);
-        CarInput.DrawModernButton(rectDiag, isDiagRec ? "■ STOP DIAG" : "● REC DIAG", diagColor, isDiagRec);
-        if (GUI.Button(rectDiag, GUIContent.none, GUIStyle.none))
+        if (isDiagRec)
         {
-            ToggleDiagnosticRecording();
+            Rect rectDiag = new Rect(btnGridX, rDiagY, bW, 28f);
+            CarInput.DrawModernButton(rectDiag, "■ STOP DIAG", diagColor, true);
+            if (GUI.Button(rectDiag, GUIContent.none, GUIStyle.none))
+            {
+                ToggleDiagnosticRecording();
+            }
+            Rect rectMark = new Rect(btnGridX + bW + bGap, rDiagY, bW, 28f);
+            CarInput.DrawModernButton(rectMark, "⚑ MARK", new Color(1f, 0.75f, 0.2f), false);
+            if (GUI.Button(rectMark, GUIContent.none, GUIStyle.none))
+            {
+                RecordDiagnosticMark();
+            }
+        }
+        else
+        {
+            Rect rectDiag = new Rect(btnGridX, rDiagY, btnGridW, 28f);
+            CarInput.DrawModernButton(rectDiag, "● REC DIAG", diagColor, false);
+            if (GUI.Button(rectDiag, GUIContent.none, GUIStyle.none))
+            {
+                ToggleDiagnosticRecording();
+            }
         }
 
         // Row 4/5: Teleport & Legacy CSV Export (Shown only when isDebugActive)

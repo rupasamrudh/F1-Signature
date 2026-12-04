@@ -140,9 +140,36 @@ namespace F1Sim.Simulation
             "steer_req_deg,steer_fl_deg,steer_fr_deg,mech_limit_deg,assist_deg," +
             "beta_deg,fy_front_n,fy_rear_n,mu_front,mu_rear,sat_front,sat_rear";
 
-        public string ToCsv(CarParams p = null)
+        public string ToCsv(CarParams p = null, InputParamsSnapshot? inputParams = null, string gitHash = null)
         {
             var sb = new StringBuilder();
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+
+            if (!string.IsNullOrEmpty(gitHash))
+            {
+                sb.AppendLine($"# GitHash={gitHash}");
+            }
+
+            if (inputParams.HasValue)
+            {
+                var ip = inputParams.Value;
+                sb.AppendLine("# --- Effective InputParams ---");
+                sb.AppendLine($"# maxTiltDeg={ip.MaxTiltDeg.ToString("F2", inv)}");
+                sb.AppendLine($"# deadzoneDeg={ip.DeadzoneDeg.ToString("F2", inv)}");
+                sb.AppendLine($"# steerExpo={ip.SteerExpo.ToString("F3", inv)}");
+                sb.AppendLine($"# useSpeedSensitiveLock={(ip.UseSpeedSensitiveLock ? "true" : "false")}");
+                sb.AppendLine($"# speedLockMinMultiplier={ip.SpeedLockMinMultiplier.ToString("F3", inv)}");
+                sb.AppendLine($"# speedLockMaxKmh={ip.SpeedLockMaxKmh.ToString("F1", inv)}");
+                sb.AppendLine($"# tiltFilter={ip.TiltFilter.ToString("F2", inv)}");
+                sb.AppendLine($"# steerSmoothing={ip.SteerSmoothing.ToString("F2", inv)}");
+                sb.AppendLine($"# autoCenter={(ip.AutoCenter ? "true" : "false")}");
+                sb.AppendLine($"# autoCenterRate={ip.AutoCenterRate.ToString("F2", inv)}");
+                sb.AppendLine($"# autoCenterWindowDeg={ip.AutoCenterWindowDeg.ToString("F2", inv)}");
+                sb.AppendLine($"# sensitivitySlider={ip.SensitivitySlider.ToString("F1", inv)}");
+                sb.AppendLine($"# invertTilt={(ip.InvertTilt ? "true" : "false")}");
+                sb.AppendLine($"# controlMode={(string.IsNullOrEmpty(ip.ControlMode) ? "Tilt" : ip.ControlMode)}");
+                sb.AppendLine("# -----------------------------");
+            }
 
             // Header lines with effective parameters if provided
             if (p != null)

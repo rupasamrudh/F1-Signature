@@ -71,7 +71,7 @@ namespace F1Sim.Editor
                 // Create Car GameObject
                 carGo = new GameObject("Car");
                 var cc = carGo.AddComponent<CarController>();
-                carGo.AddComponent<CarInput>();
+                if (carGo.GetComponent<CarInput>() == null) carGo.AddComponent<CarInput>();
 
                 // Add simple visual chassis
                 var body = GameObject.CreatePrimitive(PrimitiveType.Cube);

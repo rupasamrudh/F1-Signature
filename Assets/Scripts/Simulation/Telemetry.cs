@@ -168,6 +168,7 @@ namespace F1Sim.Simulation
                 sb.AppendLine($"# sensitivitySlider={ip.SensitivitySlider.ToString("F1", inv)}");
                 sb.AppendLine($"# invertTilt={(ip.InvertTilt ? "true" : "false")}");
                 sb.AppendLine($"# controlMode={(string.IsNullOrEmpty(ip.ControlMode) ? "Tilt" : ip.ControlMode)}");
+                sb.AppendLine($"# inputSettingsVersion={ip.InputSettingsVersion.ToString(inv)}");
                 sb.AppendLine("# -----------------------------");
             }
 

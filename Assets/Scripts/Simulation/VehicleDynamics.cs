@@ -70,6 +70,19 @@
             public int   Gear               => PT.Gear;
             public float EngineRpm          => PT.EngineRpm;
             public bool  IsShifting         => PT.IsShifting;
+            public bool  ManualGearMode     { get => PT.ManualMode; set => PT.ManualMode = value; }
+
+            public bool RequestUpshift()
+            {
+                if (PT.Gear == -1 && Vx < -0.5f) return false;
+                return Powertrain.RequestUpshift(P, PT);
+            }
+
+            public bool RequestDownshift()
+            {
+                float omegaAvg = MathF.Max((Wheels[2].omega + Wheels[3].omega) * 0.5f, 0f);
+                return Powertrain.RequestDownshift(P, PT, omegaAvg, Vx);
+            }
             // Diagnostic telemetry: per-frame snap investigation
             public float FzFrontTotal       => FzFL + FzFR;
             public float FzRearTotal        => FzRL + FzRR;
@@ -145,6 +158,8 @@
             public float LastLongClampImpulse { get; private set; }
             public bool SpinYawDampingActive { get; private set; }
             bool isBrakingActive;
+            float _reverseHoldTimer;
+            bool _brakedWhileMoving;
             float tcActuated = 1.0f;
             float lastFxBody;
 
@@ -244,6 +259,8 @@
                 initialBrakeRearN = 0f;
                 LastLongClampImpulse = 0f;
                 isBrakingActive = false;
+                _reverseHoldTimer = 0f;
+                _brakedWhileMoving = false;
                 tcActuated = 1.0f;
                 foreach (var w in Wheels)
                 {
@@ -381,7 +398,8 @@
                 float twF = P.trackWidthF * 0.5f;
                 float twR = P.trackWidthR * 0.5f;
 
-                float speed = MathF.Max(MathF.Sqrt(Vx * Vx + Vy * Vy), 0.5f);
+                float rawSpeed = MathF.Sqrt(Vx * Vx + Vy * Vy);
+                float speed = MathF.Max(rawSpeed, 0.5f);
 
                 // Auto-close DRS on heavy braking (authentic F1 regulation & safety behavior)
                 if (brake > 0.25f && Aero.CurrentMode == AeroMode.Straight)
@@ -573,40 +591,71 @@
 
                 if (PT.Gear == -1)
                 {
-                    bool movingBackward = Vx < -0.005f || avgRearOmega < -0.05f;
-                    bool holdReverseBrake = movingBackward || isBrakingActive;
-                    if (holdReverseBrake && throttle > 0.05f)
+                    if (PT.ManualMode && PT.ManualReverseEngaged)
                     {
-                        effectiveBrake = MathF.Max(throttle, brake);
+                        // Manual Reverse gear: Accelerator drives backward, Brake applies 4-wheel service brakes.
                         forwardThrottle = 0f;
-                    }
-                    else if (Vx > 0.20f && brake > 0.05f)
-                    {
-                        effectiveBrake = brake;
-                    }
-                    else if (brake > 0.1f && throttle < 0.05f)
-                    {
-                        reverseDemand = brake;
-                        effectiveBrake = 0f;
-                    }
-                    else if (throttle > 0.05f && !holdReverseBrake)
-                    {
-                        PT.Gear = 1; // Stationary and released from reverse braking: engage 1st gear for forward launch
-                        effectiveBrake = 0f;
+                        effectiveBrake  = brake;
+                        reverseDemand   = brake > 0.05f ? 0f : throttle;
                     }
                     else
                     {
-                        effectiveBrake = 0f;
+                        bool movingBackward = Vx < -0.005f || avgRearOmega < -0.05f;
+                        bool holdReverseBrake = movingBackward || isBrakingActive;
+                        if (holdReverseBrake && throttle > 0.05f)
+                        {
+                            effectiveBrake = MathF.Max(throttle, brake);
+                            forwardThrottle = 0f;
+                        }
+                        else if (Vx > 0.20f && brake > 0.05f)
+                        {
+                            effectiveBrake = brake;
+                        }
+                        else if (brake > 0.1f && throttle < 0.05f)
+                        {
+                            reverseDemand = brake;
+                            effectiveBrake = 0f;
+                        }
+                        else if (throttle > 0.05f && !holdReverseBrake)
+                        {
+                            PT.Gear = 1; // Stationary and released from reverse braking: engage 1st gear for forward launch
+                            PT.ManualReverseEngaged = false;
+                            effectiveBrake = 0f;
+                        }
+                        else
+                        {
+                            effectiveBrake = 0f;
+                        }
                     }
                 }
                 else
                 {
                     effectiveBrake = brake;
-                    if (brake > 0.1f && throttle < 0.05f && P.enableAutoReverse && speed < 0.10f && PT.Gear <= 1)
+                    if (brake <= 0.05f)
                     {
-                        PT.Gear = -1; // Engage Reverse only when vehicle is truly stationary
-                        reverseDemand = brake;
-                        effectiveBrake = 0f;
+                        _brakedWhileMoving = false;
+                        _reverseHoldTimer = 0f;
+                    }
+                    else if (rawSpeed >= 0.15f)
+                    {
+                        _brakedWhileMoving = true;
+                        _reverseHoldTimer = 0f;
+                    }
+                    else if (brake > 0.1f && throttle < 0.05f && P.enableAutoReverse && rawSpeed < 0.10f && PT.Gear <= 1)
+                    {
+                        _reverseHoldTimer += dt;
+                        float requiredHold = _brakedWhileMoving ? 0.75f : 0.04f;
+                        if (_reverseHoldTimer >= requiredHold)
+                        {
+                            PT.Gear = -1; // Engage Reverse cleanly: immediate (40ms) from rest, 0.75s after braking to a stop
+                            PT.ManualReverseEngaged = false;
+                            reverseDemand = brake;
+                            effectiveBrake = 0f;
+                        }
+                    }
+                    else
+                    {
+                        _reverseHoldTimer = 0f;
                     }
                 }
 
@@ -635,7 +684,8 @@
                     }
                 }
 
-                var (rawWheelTorque, _, _) = Powertrain.Step(P, PT, forwardThrottle, Vx, dt, FzRL, FzRR, Wheels[2].omega, Wheels[3].omega);
+                float powertrainThrottle = (PT.Gear == -1 && PT.ManualMode && PT.ManualReverseEngaged) ? reverseDemand : forwardThrottle;
+                var (rawWheelTorque, _, _) = Powertrain.Step(P, PT, powertrainThrottle, Vx, dt, FzRL, FzRR, Wheels[2].omega, Wheels[3].omega);
                 if (PT.Gear == -1)
                 {
                     // In reverse: deliver backwards drive torque capped to reverse top speed (~40 km/h) only when not braking

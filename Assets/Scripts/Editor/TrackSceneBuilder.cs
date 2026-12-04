@@ -85,18 +85,18 @@ namespace F1Sim.Editor
                 brakeBiasFront = 0.68f
             };
 
-            var ci = carGo.AddComponent<CarInput>();
+            var ci = carGo.GetComponent<CarInput>() ?? carGo.AddComponent<CarInput>();
             ci.inputParamsVersion = CarInput.CURRENT_INPUT_VERSION;
             ci.controlMode = CarInput.ControlMode.Tilt;
             ci.useTilt = true;
-            ci.sensitivitySlider = 2.0f;
-            ci.maxTiltDeg = 90f;
-            ci.deadzoneDeg = 4.5f;
-            ci.steerSmoothing = 20f;
-            ci.tiltFilter = 22f;
+            ci.sensitivitySlider = F1Sim.Simulation.TiltInputMath.DefaultSensitivitySlider;
+            ci.maxTiltDeg = F1Sim.Simulation.TiltInputMath.DefaultMaxTiltDeg;
+            ci.deadzoneDeg = F1Sim.Simulation.TiltInputMath.DefaultDeadzoneDeg;
+            ci.steerSmoothing = 120f;
+            ci.tiltFilter = 45f;
             ci.touchSteerAttackRate = 8.0f;
             ci.minPlaneG = 0.08f;
-            ci.steerExpo = 1.40f;
+            ci.steerExpo = F1Sim.Simulation.TiltInputMath.DefaultSteerExpo;
             ci.useSpeedSensitiveLock = false;
             ci.speedLockMinMultiplier = 1.0f;
             ci.speedLockMaxKmh = 320f;

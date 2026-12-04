@@ -1,13 +1,18 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.EnhancedTouch;
 
+[DisallowMultipleComponent]
 public class CarInput : MonoBehaviour
 {
     public float Steer, Throttle, Brake; // Steer: +1 = right
 
     [Header("Version")]
-    public const int CURRENT_INPUT_VERSION = 18;
+    public const int CURRENT_INPUT_VERSION = F1Sim.Simulation.TiltInputMath.CurrentInputSettingsVersion;
     public int inputParamsVersion;
+
+    const string KeyInputSettingsVersion = "F1Sig_InputSettingsVersion";
+    const string KeyInputSettingsBlob    = "F1Sig_InputSettingsBlob";
 
     public enum ControlMode { Tilt, Touch }
 
@@ -16,18 +21,18 @@ public class CarInput : MonoBehaviour
 
     [Header("Tilt & Steering Configuration")]
     public bool useTilt = true;
-    public float maxTiltDeg = 90.0f;       // Physical device roll for full lock (stable baseline: 90 deg full phone tilt)
-    public float deadzoneDeg = 4.5f;       // Stable deadzone preventing resting sensor noise/drift (4.5 deg baseline)
+    public float maxTiltDeg = F1Sim.Simulation.TiltInputMath.DefaultMaxTiltDeg;     // 40 deg full lock at default slider level 5 (range 55..25 deg)
+    public float deadzoneDeg = F1Sim.Simulation.TiltInputMath.DefaultDeadzoneDeg;   // 2.5 deg deadzone
     public float steerSmoothing = 120.0f;  // Low-latency steering output filter rate (s^-1)
     public float tiltFilter = 45.0f;       // 3-axis accelerometer low-pass filter rate (s^-1, <50ms total latency)
     public float minPlaneG = 0.08f;
-    public float steerExpo = 1.40f;        // Progressive response curve: gentle near center, full lock reachable
+    public float steerExpo = F1Sim.Simulation.TiltInputMath.DefaultSteerExpo;       // 1.50 response exponent
     public bool invertTilt = false;
     public float calibrationDelay = 3f;
 
     [Header("Sensitivity Slider (0 to 10)")]
     [Range(0, 10)]
-    public float sensitivitySlider = 2.0f; // Level 2 default (stable baseline: 90 deg max tilt)
+    public float sensitivitySlider = F1Sim.Simulation.TiltInputMath.DefaultSensitivitySlider; // Level 5 default -> 40 deg (0=55 deg Less, 10=25 deg More)
 
     [Header("Speed-Sensitive Steering Lock Curve")]
     public bool useSpeedSensitiveLock = false;   // Disabled in input layer: VehicleDynamics handles grip limits directly
@@ -108,7 +113,8 @@ public class CarInput : MonoBehaviour
             AutoCenterWindowDeg    = autoCenterWindowDeg,
             SensitivitySlider      = sensitivitySlider,
             InvertTilt             = invertTilt,
-            ControlMode            = controlMode == ControlMode.Tilt ? "Tilt" : "Touch"
+            ControlMode            = controlMode == ControlMode.Tilt ? "Tilt" : "Touch",
+            InputSettingsVersion   = CURRENT_INPUT_VERSION
         };
     }
 
@@ -120,8 +126,13 @@ public class CarInput : MonoBehaviour
     private Rect rectSensPlus;
     private Rect rectInvert;
     private Rect rectZones;
+    private Rect rectResetInput;
     private float _calibFeedbackTimer = 0f;
+    private float _settingsNoticeTimer = 0f;
+    private string _settingsNoticeText = "";
     private int _lastButtonActionFrame = -1;
+    readonly F1Sim.Simulation.HoldToToggleButton _invertHoldGuard =
+        new F1Sim.Simulation.HoldToToggleButton(F1Sim.Simulation.TiltInputMath.InvertHoldDurationSeconds);
 
     // Driving Controls: Pit Limiter & DRS Buttons
     public Rect pitLimiterZone;
@@ -129,19 +140,29 @@ public class CarInput : MonoBehaviour
     public Rect pitLimiterGuiRect;
     public Rect drsGuiRect;
 
-    // Reference to CarController for auto-center conditions
+    // Reference to CarController & dedicated MobileDrivingHUD
     CarController ctrl;
+    MobileDrivingHUD drivingHud;
+    bool _kbUpPending, _kbDownPending;
+
+    public MobileDrivingHUD DrivingHud => drivingHud;
+
+    public bool ConsumeUpshiftRequest()
+    {
+        bool r = (drivingHud != null && drivingHud.ConsumeUpshiftRequest()) || _kbUpPending;
+        _kbUpPending = false;
+        return r;
+    }
+
+    public bool ConsumeDownshiftRequest()
+    {
+        bool r = (drivingHud != null && drivingHud.ConsumeDownshiftRequest()) || _kbDownPending;
+        _kbDownPending = false;
+        return r;
+    }
 
     void Awake()
     {
-        // Load persisted preferences
-        controlMode = (ControlMode)PlayerPrefs.GetInt("F1Sig_ControlMode", (int)ControlMode.Tilt);
-        useTilt = (controlMode == ControlMode.Tilt);
-        invertTilt = PlayerPrefs.GetInt("F1Sig_InvertTilt", 0) == 1;
-        showZones = PlayerPrefs.GetInt("F1Sig_ShowZones", 1) == 1;
-        sensitivitySlider = PlayerPrefs.GetFloat("F1Sig_SteerSensSlider", 2.0f);
-        UpdateMaxTiltFromSlider();
-
         // Purge legacy tune keys if present
         if (PlayerPrefs.HasKey("F1Sig_Tune_MaxTilt"))
         {
@@ -150,63 +171,108 @@ public class CarInput : MonoBehaviour
             PlayerPrefs.DeleteKey("F1Sig_Tune_Expo");
             PlayerPrefs.DeleteKey("F1Sig_Tune_Smoothing");
             PlayerPrefs.DeleteKey("F1Sig_Tune_Deadzone");
-            PlayerPrefs.Save();
         }
 
-        if (inputParamsVersion != CURRENT_INPUT_VERSION)
+        int savedVersion = PlayerPrefs.GetInt(KeyInputSettingsVersion, 0);
+        string savedBlob = PlayerPrefs.GetString(KeyInputSettingsBlob, string.Empty);
+        var loaded = F1Sim.Simulation.TiltInputSettings.LoadFromBlob(savedBlob, out bool blobReset);
+
+        bool sceneMismatch = inputParamsVersion != CURRENT_INPUT_VERSION;
+        bool prefMismatch  = savedVersion != CURRENT_INPUT_VERSION || blobReset;
+
+        if (prefMismatch || sceneMismatch)
         {
-            Debug.LogWarning($"[CarInput] Config version mismatch (found v{inputParamsVersion}, current v{CURRENT_INPUT_VERSION}). Restoring stable baseline configuration:\n" +
-                             $"  controlMode: TILT\n" +
-                             $"  maxTiltDeg: 90.0 (slider level 2 baseline, range 95-65 deg)\n" +
-                             $"  deadzoneDeg: 4.5\n" +
-                             $"  steerExpo: 1.40\n" +
-                             $"  steerSmoothing: 20.0\n" +
-                             $"  tiltFilter: 22.0\n" +
-                             $"  invertTilt: False");
-
-            sensitivitySlider = 2.0f;
-            controlMode = ControlMode.Tilt;
-            useTilt = true;
-            invertTilt = false;
-            PlayerPrefs.SetInt("F1Sig_ControlMode", (int)ControlMode.Tilt);
-            PlayerPrefs.SetFloat("F1Sig_SteerSensSlider", 2.0f);
-            PlayerPrefs.SetInt("F1Sig_InvertTilt", 0);
-            PlayerPrefs.Save();
-
-            deadzoneDeg = 4.5f;
-            UpdateMaxTiltFromSlider();
-            steerSmoothing = 120.0f;
-            tiltFilter = 45.0f;
-            useSpeedSensitiveLock = false;
-            speedLockMinMultiplier = 1.0f;
-            speedLockMaxKmh = 320f;
-            minPlaneG = 0.08f;
-            steerExpo = 1.40f;
-            calibrationDelay = 3f;
-            autoCenter = true;
-            autoCenterRate = 2f;
-            autoCenterWindowDeg = 8f;
-            touchSteerAttackRate = 4.0f;
-            touchSteerReleaseRate = 14.0f;
-            inputParamsVersion = CURRENT_INPUT_VERSION;
+            string notice = $"Input settings updated to v{CURRENT_INPUT_VERSION} defaults (40° lock, 2.5° dz, 1.5 expo)";
+            Debug.LogWarning($"[CarInput] Input settings mismatch (prefs v{savedVersion}, scene v{inputParamsVersion}, expected v{CURRENT_INPUT_VERSION}). Resetting to defaults.");
+            ResetInputSettingsToDefaults(showNotice: true, notice: notice);
 
             var c = GetComponent<CarController>();
             if (c != null) c.ShowResetBanner();
         }
+        else
+        {
+            controlMode       = loaded.ControlMode == 1 ? ControlMode.Touch : ControlMode.Tilt;
+            useTilt           = (controlMode == ControlMode.Tilt);
+            sensitivitySlider = loaded.SensitivitySlider;
+            UpdateMaxTiltFromSlider();
+            deadzoneDeg       = loaded.DeadzoneDeg;
+            steerExpo         = loaded.SteerExpo;
+            invertTilt        = loaded.InvertTilt;
+            showZones         = loaded.ShowZones;
+            steerSmoothing    = 120.0f;
+            tiltFilter        = 45.0f;
+        }
+    }
+
+    public void SaveInputSettings()
+    {
+        var s = new F1Sim.Simulation.TiltInputSettings
+        {
+            InputSettingsVersion = CURRENT_INPUT_VERSION,
+            ControlMode          = controlMode == ControlMode.Touch ? 1 : 0,
+            SensitivitySlider    = sensitivitySlider,
+            MaxTiltDeg           = maxTiltDeg,
+            DeadzoneDeg          = deadzoneDeg,
+            SteerExpo            = steerExpo,
+            InvertTilt           = invertTilt,
+            ShowZones            = showZones
+        };
+
+        PlayerPrefs.SetInt(KeyInputSettingsVersion, CURRENT_INPUT_VERSION);
+        PlayerPrefs.SetString(KeyInputSettingsBlob, s.ToBlob());
+        PlayerPrefs.SetInt("F1Sig_ControlMode", (int)controlMode);
+        PlayerPrefs.SetFloat("F1Sig_SteerSensSlider", sensitivitySlider);
+        PlayerPrefs.SetInt("F1Sig_InvertTilt", invertTilt ? 1 : 0);
+        PlayerPrefs.SetInt("F1Sig_ShowZones", showZones ? 1 : 0);
+        PlayerPrefs.Save();
+    }
+
+    public void ResetInputSettingsToDefaults(bool showNotice = true, string notice = null)
+    {
+        var defaults = F1Sim.Simulation.TiltInputSettings.CreateDefaults();
+        controlMode            = ControlMode.Tilt;
+        useTilt                = true;
+        sensitivitySlider      = defaults.SensitivitySlider;
+        UpdateMaxTiltFromSlider();
+        deadzoneDeg            = defaults.DeadzoneDeg;
+        steerExpo              = defaults.SteerExpo;
+        invertTilt             = defaults.InvertTilt;
+        showZones              = defaults.ShowZones;
+        steerSmoothing         = 120.0f;
+        tiltFilter             = 45.0f;
+        useSpeedSensitiveLock  = false;
+        speedLockMinMultiplier = 1.0f;
+        speedLockMaxKmh        = 320f;
+        minPlaneG              = 0.08f;
+        calibrationDelay       = 3f;
+        autoCenter             = true;
+        autoCenterRate         = 2f;
+        autoCenterWindowDeg    = 8f;
+        touchSteerAttackRate   = 4.0f;
+        touchSteerReleaseRate  = 14.0f;
+        inputParamsVersion     = CURRENT_INPUT_VERSION;
+        _invertHoldGuard.Reset();
+
+        SaveInputSettings();
+
+        if (showNotice)
+        {
+            _settingsNoticeText  = string.IsNullOrEmpty(notice)
+                ? "Input settings reset to defaults (40° lock, dz 2.5°, expo 1.5)"
+                : notice;
+            _settingsNoticeTimer = 4.5f;
+        }
     }
 
     /// <summary>
-    /// Remaps 0-10 slider to maxTiltDeg:
-    /// Level 0  -> 95 deg (calmest)
-    /// Level 2  -> 90 deg (stable baseline default)
-    /// Level 5  -> 80 deg
-    /// Level 10 -> 65 deg (most sensitive)
-    /// Note: deadzoneDeg remains independent at 4.5 deg so sensitivity adjustments do not alter deadzone.
+    /// Monotonic mapping from slider [0, 10] -> maxTiltDeg [55, 25]:
+    ///   0 (Less steering) -> 55 deg | 5 (Default) -> 40 deg | 10 (More steering) -> 25 deg.
+    /// Formula: maxTiltDeg(s) = 55 - 3 * clamp(s, 0, 10).
+    /// Deadzone remains independent at 2.5 deg.
     /// </summary>
     public void UpdateMaxTiltFromSlider()
     {
-        float t = Mathf.Clamp01(sensitivitySlider / 10f);
-        maxTiltDeg = Mathf.Lerp(95f, 65f, t);
+        maxTiltDeg = F1Sim.Simulation.TiltInputMath.SliderToMaxTiltDeg(sensitivitySlider);
     }
 
     void OnEnable()
@@ -214,6 +280,7 @@ public class CarInput : MonoBehaviour
         Screen.orientation = ScreenOrientation.LandscapeLeft;
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
         Application.targetFrameRate = 60;
+        if (!EnhancedTouchSupport.enabled) EnhancedTouchSupport.Enable();
         if (Accelerometer.current != null) InputSystem.EnableDevice(Accelerometer.current);
     }
 
@@ -221,6 +288,11 @@ public class CarInput : MonoBehaviour
     {
         calibrateAt = Time.time + calibrationDelay;
         ctrl = GetComponent<CarController>();
+        drivingHud = GetComponent<MobileDrivingHUD>();
+        if (drivingHud == null)
+        {
+            drivingHud = gameObject.AddComponent<MobileDrivingHUD>();
+        }
     }
 
     public void Calibrate()
@@ -237,8 +309,8 @@ public class CarInput : MonoBehaviour
 
         controlMode = (controlMode == ControlMode.Tilt) ? ControlMode.Touch : ControlMode.Tilt;
         useTilt = (controlMode == ControlMode.Tilt);
-        PlayerPrefs.SetInt("F1Sig_ControlMode", (int)controlMode);
-        PlayerPrefs.Save();
+        _invertHoldGuard.Reset();
+        SaveInputSettings();
     }
 
     public void OnCalibratePressed()
@@ -254,16 +326,12 @@ public class CarInput : MonoBehaviour
         _lastButtonActionFrame = Time.frameCount;
 
         sensitivitySlider = Mathf.Clamp(sensitivitySlider - 1f, 0f, 10f);
-        if (controlMode == ControlMode.Tilt)
-        {
-            UpdateMaxTiltFromSlider();
-        }
-        else
+        UpdateMaxTiltFromSlider();
+        if (controlMode != ControlMode.Tilt)
         {
             touchSteerAttackRate = Mathf.Lerp(2.5f, 5.0f, sensitivitySlider / 10f);
         }
-        PlayerPrefs.SetFloat("F1Sig_SteerSensSlider", sensitivitySlider);
-        PlayerPrefs.Save();
+        SaveInputSettings();
     }
 
     public void OnSensPlusPressed()
@@ -272,16 +340,19 @@ public class CarInput : MonoBehaviour
         _lastButtonActionFrame = Time.frameCount;
 
         sensitivitySlider = Mathf.Clamp(sensitivitySlider + 1f, 0f, 10f);
-        if (controlMode == ControlMode.Tilt)
-        {
-            UpdateMaxTiltFromSlider();
-        }
-        else
+        UpdateMaxTiltFromSlider();
+        if (controlMode != ControlMode.Tilt)
         {
             touchSteerAttackRate = Mathf.Lerp(2.5f, 5.0f, sensitivitySlider / 10f);
         }
-        PlayerPrefs.SetFloat("F1Sig_SteerSensSlider", sensitivitySlider);
-        PlayerPrefs.Save();
+        SaveInputSettings();
+    }
+
+    public void OnResetInputSettingsPressed()
+    {
+        if (_lastButtonActionFrame == Time.frameCount) return;
+        _lastButtonActionFrame = Time.frameCount;
+        ResetInputSettingsToDefaults(showNotice: true, notice: "Input settings reset to defaults (40° lock, dz 2.5°, expo 1.5)");
     }
 
     public void ToggleInvertTilt()
@@ -290,8 +361,9 @@ public class CarInput : MonoBehaviour
         _lastButtonActionFrame = Time.frameCount;
 
         invertTilt = !invertTilt;
-        PlayerPrefs.SetInt("F1Sig_InvertTilt", invertTilt ? 1 : 0);
-        PlayerPrefs.Save();
+        SaveInputSettings();
+        _settingsNoticeText  = invertTilt ? "Tilt Steering INVERTED" : "Tilt Steering NORMAL";
+        _settingsNoticeTimer = 2.5f;
     }
 
     public void ToggleShowZones()
@@ -300,45 +372,52 @@ public class CarInput : MonoBehaviour
         _lastButtonActionFrame = Time.frameCount;
 
         showZones = !showZones;
-        PlayerPrefs.SetInt("F1Sig_ShowZones", showZones ? 1 : 0);
-        PlayerPrefs.Save();
+        SaveInputSettings();
     }
 
     void UpdateButtonRects(float sw, float sh)
     {
         float centerBtnX = sw * 0.5f;
         float btnY = 126f;
-        float btnH = 34f;
+        float btnH = 38f;
+
+        float wMinus = 52f, wSensLbl = 104f, wPlus = 52f, wReset = 80f;
+        float gap = 6f;
 
         if (controlMode == ControlMode.Tilt)
         {
-            float wMode = 96f, wCalib = 96f, wMinus = 36f, wSensLbl = 68f, wPlus = 36f, wInv = 78f;
-            float gap = 6f;
-            float totalW = wMode + gap + wCalib + gap + wMinus + 3f + wSensLbl + 3f + wPlus + gap + wInv;
+            float wMode = 92f, wCalib = 92f;
+            float totalW = wMode + gap + wCalib + gap + wMinus + 3f + wSensLbl + 3f + wPlus + gap + wReset;
             float curX = centerBtnX - totalW * 0.5f;
 
-            rectMode      = new Rect(curX, btnY, wMode, btnH); curX += wMode + gap;
-            rectCalibrate = new Rect(curX, btnY, wCalib, btnH); curX += wCalib + gap;
-            rectSensMinus = new Rect(curX, btnY, wMinus, btnH); curX += wMinus + 3f;
-            rectSensLabel = new Rect(curX, btnY, wSensLbl, btnH); curX += wSensLbl + 3f;
-            rectSensPlus  = new Rect(curX, btnY, wPlus, btnH); curX += wPlus + gap;
-            rectInvert    = new Rect(curX, btnY, wInv, btnH);
-            rectZones     = Rect.zero;
+            rectMode       = new Rect(curX, btnY, wMode, btnH); curX += wMode + gap;
+            rectCalibrate  = new Rect(curX, btnY, wCalib, btnH); curX += wCalib + gap;
+            rectSensMinus  = new Rect(curX, btnY, wMinus, btnH); curX += wMinus + 3f;
+            rectSensLabel  = new Rect(curX, btnY, wSensLbl, btnH); curX += wSensLbl + 3f;
+            rectSensPlus   = new Rect(curX, btnY, wPlus, btnH); curX += wPlus + gap;
+            rectResetInput = new Rect(curX, btnY, wReset, btnH);
+            rectZones      = Rect.zero;
+
+            // Invert Tilt button isolated in the top strip to the left of Minimap (away from steering & pedals),
+            // requiring a deliberate 0.5s press-and-hold.
+            float invW = 124f;
+            float invX = Mathf.Min(sw * 0.5f - 88f - invW, Mathf.Max(sw * 0.5f - 216f, 150f));
+            rectInvert = new Rect(invX, 12f, invW, 38f);
         }
         else // Touch Mode
         {
-            float wMode = 106f, wZones = 96f, wMinus = 36f, wSensLbl = 68f, wPlus = 36f;
-            float gap = 6f;
-            float totalW = wMode + gap + wZones + gap + wMinus + 3f + wSensLbl + 3f + wPlus;
+            float wMode = 100f, wZones = 86f;
+            float totalW = wMode + gap + wZones + gap + wMinus + 3f + wSensLbl + 3f + wPlus + gap + wReset;
             float curX = centerBtnX - totalW * 0.5f;
 
-            rectMode      = new Rect(curX, btnY, wMode, btnH); curX += wMode + gap;
-            rectZones     = new Rect(curX, btnY, wZones, btnH); curX += wZones + gap;
-            rectSensMinus = new Rect(curX, btnY, wMinus, btnH); curX += wMinus + 3f;
-            rectSensLabel = new Rect(curX, btnY, wSensLbl, btnH); curX += wSensLbl + 3f;
-            rectSensPlus  = new Rect(curX, btnY, wPlus, btnH);
-            rectCalibrate = Rect.zero;
-            rectInvert    = Rect.zero;
+            rectMode       = new Rect(curX, btnY, wMode, btnH); curX += wMode + gap;
+            rectZones      = new Rect(curX, btnY, wZones, btnH); curX += wZones + gap;
+            rectSensMinus  = new Rect(curX, btnY, wMinus, btnH); curX += wMinus + 3f;
+            rectSensLabel  = new Rect(curX, btnY, wSensLbl, btnH); curX += wSensLbl + 3f;
+            rectSensPlus   = new Rect(curX, btnY, wPlus, btnH); curX += wPlus + gap;
+            rectResetInput = new Rect(curX, btnY, wReset, btnH);
+            rectCalibrate  = Rect.zero;
+            rectInvert     = Rect.zero;
         }
     }
 
@@ -365,12 +444,18 @@ public class CarInput : MonoBehaviour
             return;
         }
 
+        if (HitTest(rectResetInput, guiPos))
+        {
+            OnResetInputSettingsPressed();
+            return;
+        }
+
         if (controlMode == ControlMode.Tilt)
         {
             if (HitTest(rectCalibrate, guiPos)) OnCalibratePressed();
             else if (HitTest(rectSensMinus, guiPos)) OnSensMinusPressed();
             else if (HitTest(rectSensPlus, guiPos)) OnSensPlusPressed();
-            else if (HitTest(rectInvert, guiPos)) ToggleInvertTilt();
+            // Note: rectInvert is NEVER toggled by single-tap; requires 0.5s press-and-hold in Update().
         }
         else
         {
@@ -400,166 +485,134 @@ public class CarInput : MonoBehaviour
         isTouchSteeringRight = false;
         relDeg = 0f;
         autoCenterTimer = 0f;
+        _kbUpPending = false;
+        _kbDownPending = false;
+        _invertHoldGuard.Reset();
+        if (drivingHud != null) drivingHud.ResetAll();
+    }
+
+    void OnApplicationFocus(bool hasFocus)
+    {
+        if (!hasFocus)
+        {
+            Throttle = 0f;
+            Brake = 0f;
+            RawThrottle = 0f;
+            RawBrake = 0f;
+            _kbUpPending = false;
+            _kbDownPending = false;
+            _invertHoldGuard.Reset();
+            if (drivingHud != null) drivingHud.ResetAll();
+        }
     }
 
     void Update()
     {
         float W = Screen.width, H = Screen.height;
-        float thrW = W * pedalWidthRatio;
-        float thrH = H * pedalHeightRatio;
-        float brkW = W * brakeWidthRatio;
-        float brkH = H * brakeHeightRatio;
+        if (drivingHud == null) drivingHud = GetComponent<MobileDrivingHUD>() ?? gameObject.AddComponent<MobileDrivingHUD>();
+        drivingHud.UpdateLayout(W, H);
+        brakeZone    = drivingHud.BrakeZone;
+        throttleZone = drivingHud.ThrottleZone;
 
-        // Brake on left side (smaller), Throttle on right side (larger)
-        brakeZone    = new Rect(W * 0.03f, 0f, brkW, brkH);
-        throttleZone = new Rect(W * (1.0f - 0.03f - pedalWidthRatio), 0f, thrW, thrH);
-
-        // Circular Tactical Buttons on the Left Side (directly above Brake pedal)
-        // Enlarged button size for easy thumb targeting during mobile gameplay
-        float btnD = Mathf.Clamp(H * 0.17f, 75f, 105f);
-        float btnGap = 16f;
+        // Circular Tactical Buttons on the Left Side (directly above Brake slider)
+        float btnD = Mathf.Clamp(H * 0.15f, 64f, 96f);
+        float btnGap = 12f;
         float clusterW = btnD * 2f + btnGap;
-        float startX = brakeZone.x + Mathf.Max(0f, (brkW - clusterW) * 0.5f);
+        float startX = brakeZone.x + Mathf.Max(0f, (brakeZone.width - clusterW) * 0.5f);
 
-        // Both circular buttons on left side (screen coords: y=0 is bottom):
-        pitLimiterZone = new Rect(startX, brkH + 12f, btnD, btnD);
-        drsZone        = new Rect(startX + btnD + btnGap, brkH + 12f, btnD, btnD);
+        pitLimiterZone = new Rect(startX, brakeZone.yMax + 12f, btnD, btnD);
+        drsZone        = new Rect(startX + btnD + btnGap, brakeZone.yMax + 12f, btnD, btnD);
 
         pitLimiterGuiRect = ToGui(pitLimiterZone);
         drsGuiRect        = ToGui(drsZone);
 
+        // Update pointer-captured variable pedals, discrete gear buttons & touch-steering
+        drivingHud.ProcessInputs(W, H, pitLimiterZone, drsZone, controlMode == ControlMode.Touch);
+
         float dt = Time.deltaTime;
         if (_calibFeedbackTimer > 0f)
             _calibFeedbackTimer -= dt;
+        if (_settingsNoticeTimer > 0f)
+            _settingsNoticeTimer -= dt;
 
         UpdateButtonRects(W, H);
 
         steerTarget = 0f;
-        float thrTarget = 0f, brkTarget = 0f;
-        isTouchSteeringLeft = false;
-        isTouchSteeringRight = false;
-        ThrottlePressed = false;
-        BrakePressed = false;
-        ThrottleTouchX = -1f;
-        ThrottleTouchY = -1f;
-        BrakeTouchX = -1f;
-        BrakeTouchY = -1f;
+        float thrTarget = drivingHud.ThrottleValue;
+        float brkTarget = drivingHud.BrakeValue;
+        bool touchThrActive = drivingHud.IsThrottlePressed;
+        bool touchBrkActive = drivingHud.IsBrakePressed;
+        ThrottlePressed = touchThrActive;
+        BrakePressed    = touchBrkActive;
+        ThrottleTouchX  = drivingHud.ThrottleTouchX;
+        ThrottleTouchY  = drivingHud.ThrottleTouchY;
+        BrakeTouchX     = drivingHud.BrakeTouchX;
+        BrakeTouchY     = drivingHud.BrakeTouchY;
 
-        // Process Touchscreen touches
-        // FULL MULTI-TOUCH SUPPORT:
-        // Every active touch is evaluated simultaneously. A player can hold throttle with one finger
-        // while tapping/holding DRS, Pit Limiter, Brake, or Steering with other fingers without conflict.
-        var ts = Touchscreen.current;
-        if (ts != null)
+        isTouchSteeringLeft  = controlMode == ControlMode.Touch && drivingHud.IsTouchSteerLeft;
+        isTouchSteeringRight = controlMode == ControlMode.Touch && drivingHud.IsTouchSteerRight;
+
+        // Route non-HUD new touches/clicks strictly to top toolbar, Pit Limiter, and DRS buttons,
+        // and evaluate 0.5s press-and-hold on the isolated Invert Tilt control.
+        float toolbarBandPx = Mathf.Min(170f, H * 0.35f);
+        var contacts = drivingHud.ActiveContacts;
+        int contactCount = drivingHud.ActiveContactCount;
+        bool invHeldThisFrame = false;
+        int  invHoldPointerId = F1Sim.Simulation.HoldToToggleButton.NoPointer;
+        for (int i = 0; i < contactCount; i++)
         {
-            foreach (var touch in ts.touches)
+            var c = contacts[i];
+            if (drivingHud.OwnsPointer(c.PointerId)) continue;
+
+            Vector2 p = new Vector2(c.X, c.Y);
+            Vector2 guiPos = new Vector2(p.x, H - p.y);
+
+            if (controlMode == ControlMode.Tilt && c.IsPressed && !c.IsEnded && HitTest(rectInvert, guiPos, 2f))
             {
-                if (!touch.press.isPressed) continue;
-                Vector2 p = touch.position.ReadValue();
-                Vector2 guiPos = new Vector2(p.x, H - p.y);
-
-                // Top toolbar area: button taps only, never steering/pedals
-                if (guiPos.y <= 170f)
+                if (!invHeldThisFrame || c.PointerId == _invertHoldGuard.ActivePointerId)
                 {
-                    if (touch.press.wasPressedThisFrame)
-                    {
-                        CheckButtonPress(guiPos);
-                    }
-                    continue;
+                    invHeldThisFrame = true;
+                    invHoldPointerId = c.PointerId;
                 }
+            }
 
-                // Circular Pit Limiter and DRS buttons:
-                // Evaluated per-touch so pressing either button does NOT cancel active throttle or brake touches
-                if (HitTestCircle(pitLimiterZone, p))
-                {
-                    if (touch.press.wasPressedThisFrame && ctrl != null)
-                        ctrl.TogglePitLimiter();
-                    continue;
-                }
-                if (HitTestCircle(drsZone, p))
-                {
-                    if (touch.press.wasPressedThisFrame && ctrl != null)
-                        ctrl.ToggleAero();
-                    continue;
-                }
+            if (!c.IsBegan) continue;
 
-                // Pedal detection (multi-touch independent — throttle and brake can be held simultaneously)
-                bool inThrottle = throttleZone.Contains(p);
-                bool inBrake    = brakeZone.Contains(p);
+            if (guiPos.y <= toolbarBandPx)
+            {
+                CheckButtonPress(guiPos);
+                continue;
+            }
 
-                if (inThrottle)
+            if (HitTestCircle(pitLimiterZone, p) && ctrl != null)
+            {
+                if (_lastButtonActionFrame != Time.frameCount)
                 {
-                    thrTarget = 1f;
-                    ThrottlePressed = true;
-                    ThrottleTouchX = p.x;
-                    ThrottleTouchY = p.y;
+                    _lastButtonActionFrame = Time.frameCount;
+                    ctrl.TogglePitLimiter();
                 }
-                if (inBrake)
+                continue;
+            }
+            if (HitTestCircle(drsZone, p) && ctrl != null)
+            {
+                if (_lastButtonActionFrame != Time.frameCount)
                 {
-                    brkTarget = 1f;
-                    BrakePressed = true;
-                    BrakeTouchX = p.x;
-                    BrakeTouchY = p.y;
-                }
-
-                // Touch steering: any touch NOT on a pedal zone or tactical button counts as a steer touch
-                if (controlMode == ControlMode.Touch && !inThrottle && !inBrake)
-                {
-                    if (p.x < W * 0.5f) isTouchSteeringLeft  = true;
-                    else                 isTouchSteeringRight = true;
+                    _lastButtonActionFrame = Time.frameCount;
+                    ctrl.ToggleAero();
                 }
             }
         }
 
-        // Process Mouse input (allows testing inside Unity Editor and Desktop builds)
-        // Same fix applied: pedal and steering are independent, not mutually exclusive
-        var mouse = Mouse.current;
-        if (mouse != null)
+        if (controlMode == ControlMode.Tilt)
         {
-            Vector2 mp = mouse.position.ReadValue();
-            Vector2 guiPos = new Vector2(mp.x, H - mp.y);
-
-            if (mouse.leftButton.wasPressedThisFrame && guiPos.y <= 170f)
+            if (_invertHoldGuard.UpdateHold(invHeldThisFrame, invHoldPointerId, dt))
             {
-                CheckButtonPress(guiPos);
+                ToggleInvertTilt();
             }
-
-            if (mouse.leftButton.wasPressedThisFrame && guiPos.y > 170f)
-            {
-                if (HitTestCircle(pitLimiterZone, mp) && ctrl != null)
-                    ctrl.TogglePitLimiter();
-                else if (HitTestCircle(drsZone, mp) && ctrl != null)
-                    ctrl.ToggleAero();
-            }
-
-            if (mouse.leftButton.isPressed && guiPos.y > 170f)
-            {
-                if (!HitTestCircle(pitLimiterZone, mp) && !HitTestCircle(drsZone, mp))
-                {
-                    bool inThrottleMouse = throttleZone.Contains(mp);
-                    bool inBrakeMouse    = brakeZone.Contains(mp);
-                    if (inThrottleMouse)
-                    {
-                        thrTarget = 1f;
-                        ThrottlePressed = true;
-                        ThrottleTouchX = mp.x;
-                        ThrottleTouchY = mp.y;
-                    }
-                    if (inBrakeMouse)
-                    {
-                        brkTarget = 1f;
-                        BrakePressed = true;
-                        BrakeTouchX = mp.x;
-                        BrakeTouchY = mp.y;
-                    }
-
-                    if (controlMode == ControlMode.Touch && !inThrottleMouse && !inBrakeMouse)
-                    {
-                        if (mp.x < W * 0.5f) isTouchSteeringLeft = true;
-                        else isTouchSteeringRight = true;
-                    }
-                }
-            }
+        }
+        else if (_invertHoldGuard.IsHolding)
+        {
+            _invertHoldGuard.Reset();
         }
 
         // Speed scaling multiplier
@@ -680,22 +733,25 @@ public class CarInput : MonoBehaviour
         }
 
         // Keyboard fallback (for editor testing)
+        bool kbThr = false, kbBrk = false;
         var kb = Keyboard.current;
         if (kb != null)
         {
             if (kb.dKey.isPressed) steerTarget =  1f;
             if (kb.aKey.isPressed) steerTarget = -1f;
-            if (kb.wKey.isPressed) thrTarget = 1f;
-            if (kb.sKey.isPressed) brkTarget = 1f;
+            if (kb.wKey.isPressed && !touchThrActive) { thrTarget = 1f; kbThr = true; }
+            if (kb.sKey.isPressed && !touchBrkActive) { brkTarget = 1f; kbBrk = true; }
+            if (kb.eKey.wasPressedThisFrame || kb.upArrowKey.wasPressedThisFrame) _kbUpPending = true;
+            if (kb.qKey.wasPressedThisFrame || kb.downArrowKey.wasPressedThisFrame) _kbDownPending = true;
         }
 
-        RawThrottle = thrTarget;
-        RawBrake    = brkTarget;
+        RawThrottle = Mathf.Clamp01(thrTarget);
+        RawBrake    = Mathf.Clamp01(brkTarget);
 
-        // Smooth output to vehicle steering rack
+        // Smooth output to vehicle steering rack; spatial touch sliders track finger continuously without lag and zero on release
         Steer    = Mathf.Lerp(Steer,    steerTarget, 1f - Mathf.Exp(-steerSmoothing * dt));
-        Throttle = Mathf.MoveTowards(Throttle, thrTarget, (thrTarget > Throttle ? 4f : 8f) * dt);
-        Brake    = Mathf.MoveTowards(Brake,    brkTarget, (brkTarget > Brake    ? 6f : 10f) * dt);
+        Throttle = kbThr ? Mathf.MoveTowards(Throttle, thrTarget, 4f * dt) : RawThrottle;
+        Brake    = kbBrk ? Mathf.MoveTowards(Brake,    brkTarget, 6f * dt) : RawBrake;
 
         if (DiagRecorder != null && DiagRecorder.IsRecording)
         {
@@ -723,7 +779,12 @@ public class CarInput : MonoBehaviour
                 BrakeTouchX,
                 BrakeTouchY,
                 RawThrottle,
-                RawBrake);
+                RawBrake,
+                invertTilt,
+                maxTiltDeg,
+                deadzoneDeg,
+                steerExpo,
+                CURRENT_INPUT_VERSION);
         }
     }
 
@@ -742,7 +803,8 @@ public class CarInput : MonoBehaviour
             ToggleControlMode();
         }
 
-        // 2. Mode-specific buttons
+        // 2. Mode-specific buttons (always display maxTiltDeg in degrees & slider direction Less / More)
+        string sensSub = $"{maxTiltDeg:0}° LOCK";
         if (controlMode == ControlMode.Tilt)
         {
             // Calibrate button
@@ -754,24 +816,46 @@ public class CarInput : MonoBehaviour
                 OnCalibratePressed();
             }
 
-            // Sensitivity [-] SENS X [+]
-            DrawModernButton(rectSensMinus, "—", new Color(0.7f, 0.75f, 0.85f), false);
+            // Sensitivity [- LESS] [SENS X / XX° LOCK] [+ MORE]
+            DrawModernButton(rectSensMinus, "−", new Color(0.7f, 0.75f, 0.85f), false, "LESS");
             if (GUI.Button(rectSensMinus, GUIContent.none, GUIStyle.none))
             {
                 OnSensMinusPressed();
             }
-            DrawModernButton(rectSensLabel, $"SENS {sensitivitySlider:0}", new Color(0.4f, 0.8f, 1f), false);
-            DrawModernButton(rectSensPlus, "+", new Color(0.7f, 0.75f, 0.85f), false);
+            DrawModernButton(rectSensLabel, $"SENS {sensitivitySlider:0} ({maxTiltDeg:0}°)", new Color(0.4f, 0.85f, 1f), false, sensSub);
+            DrawModernButton(rectSensPlus, "+", new Color(0.7f, 0.75f, 0.85f), false, "MORE");
             if (GUI.Button(rectSensPlus, GUIContent.none, GUIStyle.none))
             {
                 OnSensPlusPressed();
             }
 
-            // Invert tilt toggle
-            DrawModernButton(rectInvert, invertTilt ? "INV: ON" : "INV: OFF", invertTilt ? new Color(1f, 0.6f, 0.2f) : new Color(0.6f, 0.65f, 0.75f), invertTilt);
-            if (GUI.Button(rectInvert, GUIContent.none, GUIStyle.none))
+            // Reset Input Settings button
+            DrawModernButton(rectResetInput, "RESET", new Color(1f, 0.58f, 0.35f), false, "INPUT");
+            if (GUI.Button(rectResetInput, GUIContent.none, GUIStyle.none))
             {
-                ToggleInvertTilt();
+                OnResetInputSettingsPressed();
+            }
+
+            // Isolated Invert Tilt button (top strip left of Minimap, 0.5s press-and-hold required)
+            bool holdingInv = _invertHoldGuard.IsHolding;
+            float invProgress = _invertHoldGuard.HoldProgress;
+            string invTitle = invertTilt ? "⚠ INV: ON" : "INV: OFF";
+            string invSub = holdingInv
+                ? $"HOLD {(int)Mathf.Round(invProgress * 100f)}%"
+                : "HOLD 0.5s";
+            Color invCol = invertTilt ? new Color(1f, 0.55f, 0.15f) : new Color(0.6f, 0.65f, 0.75f);
+            DrawModernButton(rectInvert, invTitle, invCol, invertTilt || holdingInv, invSub);
+            if (holdingInv && _zonePixel != null)
+            {
+                Color prevG = GUI.color;
+                GUI.color = new Color(1f, 0.82f, 0.25f, 0.90f);
+                GUI.DrawTexture(new Rect(rectInvert.x + 3f, rectInvert.yMax - 4f, (rectInvert.width - 6f) * invProgress, 3f), _zonePixel);
+                GUI.color = prevG;
+            }
+            if (invertTilt)
+            {
+                Rect invBanner = new Rect(rectInvert.x, rectInvert.yMax + 4f, rectInvert.width, 20f);
+                DrawModernButton(invBanner, "TILT INVERTED", new Color(1f, 0.45f, 0.15f), true);
             }
         }
         else // Touch Mode
@@ -783,18 +867,32 @@ public class CarInput : MonoBehaviour
                 ToggleShowZones();
             }
 
-            // Sensitivity [-] SENS X [+]
-            DrawModernButton(rectSensMinus, "—", new Color(0.7f, 0.75f, 0.85f), false);
+            // Sensitivity [- LESS] [SENS X / XX° LOCK] [+ MORE]
+            DrawModernButton(rectSensMinus, "−", new Color(0.7f, 0.75f, 0.85f), false, "LESS");
             if (GUI.Button(rectSensMinus, GUIContent.none, GUIStyle.none))
             {
                 OnSensMinusPressed();
             }
-            DrawModernButton(rectSensLabel, $"SENS {sensitivitySlider:0}", new Color(0.4f, 0.8f, 1f), false);
-            DrawModernButton(rectSensPlus, "+", new Color(0.7f, 0.75f, 0.85f), false);
+            DrawModernButton(rectSensLabel, $"SENS {sensitivitySlider:0} ({maxTiltDeg:0}°)", new Color(0.4f, 0.85f, 1f), false, sensSub);
+            DrawModernButton(rectSensPlus, "+", new Color(0.7f, 0.75f, 0.85f), false, "MORE");
             if (GUI.Button(rectSensPlus, GUIContent.none, GUIStyle.none))
             {
                 OnSensPlusPressed();
             }
+
+            // Reset Input Settings button
+            DrawModernButton(rectResetInput, "RESET", new Color(1f, 0.58f, 0.35f), false, "INPUT");
+            if (GUI.Button(rectResetInput, GUIContent.none, GUIStyle.none))
+            {
+                OnResetInputSettingsPressed();
+            }
+        }
+
+        // Settings reset / version upgrade notice banner
+        if (_settingsNoticeTimer > 0f && !string.IsNullOrEmpty(_settingsNoticeText))
+        {
+            Rect noticeRect = new Rect(sw * 0.5f - 230f, 170f, 460f, 28f);
+            DrawModernButton(noticeRect, _settingsNoticeText, new Color(0.25f, 0.85f, 1f), true);
         }
 
         // Steer HUD status readout (Cleanly shown only when Debug is ON)
@@ -859,9 +957,6 @@ public class CarInput : MonoBehaviour
                 _zonePixel.SetPixel(0, 0, Color.white);
                 _zonePixel.Apply();
             }
-
-            DrawTouchZone(ToGui(brakeZone), Brake > 0.05f, "BRAKE", new Color(1f, 0.28f, 0.28f));
-            DrawTouchZone(ToGui(throttleZone), Throttle > 0.05f, "THROTTLE", new Color(0.2f, 0.95f, 0.35f));
 
             if (controlMode == ControlMode.Touch)
             {

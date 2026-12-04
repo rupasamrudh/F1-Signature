@@ -307,7 +307,6 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 1012662579}
-  - component: {fileID: 1012662581}
   - component: {fileID: 1012662578}
   - component: {fileID: 1012662580}
   m_Layer: 0
@@ -456,60 +455,18 @@ MonoBehaviour:
   Steer: 0
   Throttle: 0
   Brake: 0
-  inputParamsVersion: 15
+  inputParamsVersion: 19
   controlMode: 0
   useTilt: 1
-  maxTiltDeg: 90
-  deadzoneDeg: 4.5
-  steerSmoothing: 14
-  tiltFilter: 20
+  maxTiltDeg: 40
+  deadzoneDeg: 2.5
+  steerSmoothing: 120
+  tiltFilter: 45
   minPlaneG: 0.08
-  steerExpo: 1.4
+  steerExpo: 1.5
   invertTilt: 0
   calibrationDelay: 3
-  sensitivitySlider: 2
-  useSpeedSensitiveLock: 0
-  speedLockMinMultiplier: 1
-  speedLockMaxKmh: 320
-  autoCenter: 1
-  autoCenterRate: 2
-  autoCenterWindowDeg: 8
-  touchSteerAttackRate: 4
-  touchSteerReleaseRate: 14
-  showZones: 1
-  pedalWidthRatio: 0.22
-  pedalHeightRatio: 0.4
-  brakeWidthRatio: 0.15
-  brakeHeightRatio: 0.3
-  pedalOpacity: 0.22
-  pedalActiveOpacity: 0.55
---- !u!114 &1012662581
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 1012662577}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: e1e0bf9ead132c24fb5f8f901f4b6e55, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: Assembly-CSharp::CarInput
-  Steer: 0
-  Throttle: 0
-  Brake: 0
-  inputParamsVersion: 0
-  controlMode: 0
-  useTilt: 1
-  maxTiltDeg: 90
-  deadzoneDeg: 4.5
-  steerSmoothing: 14
-  tiltFilter: 20
-  minPlaneG: 0.08
-  steerExpo: 1.4
-  invertTilt: 0
-  calibrationDelay: 3
-  sensitivitySlider: 2
+  sensitivitySlider: 5
   useSpeedSensitiveLock: 0
   speedLockMinMultiplier: 1
   speedLockMaxKmh: 320

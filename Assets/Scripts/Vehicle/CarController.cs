@@ -595,6 +595,16 @@ public class CarController : MonoBehaviour
         stepTimer.Restart();
         float prevStepX = model.X;
         float prevStepZ = model.Z;
+        if (!isAutoLapActive && input != null)
+        {
+            model.ManualGearMode = input.DrivingHud == null || input.DrivingHud.IsManualGearMode;
+            if (input.ConsumeUpshiftRequest()) model.RequestUpshift();
+            if (input.ConsumeDownshiftRequest()) model.RequestDownshift();
+        }
+        else if (isAutoLapActive)
+        {
+            model.ManualGearMode = false;
+        }
         model.Step(Time.fixedDeltaTime, steerCmd, thrCmd, brkCmd);
         stepTimer.Stop();
 

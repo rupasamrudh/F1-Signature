@@ -169,6 +169,12 @@ namespace F1Sim.Simulation
                 sb.AppendLine($"# invertTilt={(ip.InvertTilt ? "true" : "false")}");
                 sb.AppendLine($"# controlMode={(string.IsNullOrEmpty(ip.ControlMode) ? "Tilt" : ip.ControlMode)}");
                 sb.AppendLine($"# inputSettingsVersion={ip.InputSettingsVersion.ToString(inv)}");
+                sb.AppendLine($"# screenOrientation={(string.IsNullOrEmpty(ip.ScreenOrientationStr) ? "Unknown" : ip.ScreenOrientationStr)}");
+                sb.AppendLine($"# deviceOrientation={(string.IsNullOrEmpty(ip.DeviceOrientationStr) ? "Unknown" : ip.DeviceOrientationStr)}");
+                sb.AppendLine($"# compensateScreenOrient={(ip.CompensateForScreenOrientation ? "true" : "false")}");
+                sb.AppendLine($"# dirCalibSign={ip.DirCalibSign.ToString(inv)}");
+                sb.AppendLine($"# dirCalibAngleDeg={ip.DirCalibAngleDeg.ToString("F2", inv)}");
+                sb.AppendLine($"# dirCalibResult={(string.IsNullOrEmpty(ip.DirCalibResult) ? "NONE" : ip.DirCalibResult)}");
                 sb.AppendLine("# -----------------------------");
             }
 

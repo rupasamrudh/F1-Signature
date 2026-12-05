@@ -30,6 +30,51 @@ namespace F1Sim.Simulation
         public bool  InvertTilt;
         public string ControlMode;
         public int   InputSettingsVersion;
+        public string ScreenOrientationStr;
+        public string DeviceOrientationStr;
+        public bool  CompensateForScreenOrientation;
+        public int   DirCalibSign;
+        public float DirCalibAngleDeg;
+        public string DirCalibResult;
+    }
+
+    public static class OrientationTelemetryCodec
+    {
+        public const byte OrientUnknown            = 0;
+        public const byte OrientPortrait           = 1;
+        public const byte OrientPortraitUpsideDown = 2;
+        public const byte OrientLandscapeLeft      = 3;
+        public const byte OrientLandscapeRight     = 4;
+        public const byte OrientFaceUp             = 5;
+        public const byte OrientFaceDown           = 6;
+        public const byte OrientInputSystemOnly    = 7;
+
+        public const byte DirResultNone           = 0;
+        public const byte DirResultAutoNormal     = 1;
+        public const byte DirResultAutoInverted   = 2;
+        public const byte DirResultTimeoutKept    = 3;
+        public const byte DirResultManualOverride = 4;
+
+        public static string DecodeOrientation(byte code) => code switch
+        {
+            OrientPortrait           => "Portrait",
+            OrientPortraitUpsideDown => "PortraitUpsideDown",
+            OrientLandscapeLeft      => "LandscapeLeft",
+            OrientLandscapeRight     => "LandscapeRight",
+            OrientFaceUp             => "FaceUp",
+            OrientFaceDown           => "FaceDown",
+            OrientInputSystemOnly    => "InputSystemOnly",
+            _                        => "Unknown"
+        };
+
+        public static string DecodeDirResult(byte code) => code switch
+        {
+            DirResultAutoNormal     => "AUTO_NORMAL",
+            DirResultAutoInverted   => "AUTO_INVERTED",
+            DirResultTimeoutKept    => "TIMEOUT_KEPT",
+            DirResultManualOverride => "MANUAL_OVERRIDE",
+            _                       => "NONE"
+        };
     }
 
     public struct DiagnosticSample
@@ -67,6 +112,12 @@ namespace F1Sim.Simulation
         public float DeadzoneDeg;
         public float SteerExpo;
         public int   InputSettingsVersion;
+        public byte  ScreenOrientationCode;
+        public byte  DeviceOrientationCode;
+        public byte  CompensateScreenOrient;
+        public sbyte DirCalibSign;
+        public float DirCalibAngleDeg;
+        public byte  DirCalibResultCode;
 
         // ── Physics, Tyre, Suspension & Track fields (valid when Kind == Physics)
         public float DriverSteerDeg;
@@ -217,41 +268,53 @@ namespace F1Sim.Simulation
             float maxTiltDeg = TiltInputMath.DefaultMaxTiltDeg,
             float deadzoneDeg = TiltInputMath.DefaultDeadzoneDeg,
             float steerExpo = TiltInputMath.DefaultSteerExpo,
-            int inputSettingsVersion = TiltInputMath.CurrentInputSettingsVersion)
+            int inputSettingsVersion = TiltInputMath.CurrentInputSettingsVersion,
+            byte screenOrientationCode = 0,
+            byte deviceOrientationCode = 0,
+            bool compensateForScreenOrientation = true,
+            sbyte dirCalibSign = 0,
+            float dirCalibAngleDeg = 0f,
+            byte dirCalibResultCode = 0)
         {
             if (!IsRecording) return;
 
             DiagnosticSample s = default;
-            s.Kind                 = DiagnosticRecordKind.Input;
-            s.Timestamp            = timestamp;
-            s.Dt                   = dt;
-            s.RawAccX              = rawAccX;
-            s.RawAccY              = rawAccY;
-            s.RawAccZ              = rawAccZ;
-            s.FilteredGravX        = filteredGravX;
-            s.FilteredGravY        = filteredGravY;
-            s.FilteredGravZ        = filteredGravZ;
-            s.RawBankDeg           = rawBankDeg;
-            s.RollDeg              = rollDeg;
-            s.OffsetDeg            = offsetDeg;
-            s.RelTiltDeg           = relTiltDeg;
-            s.SteerTarget          = steerTarget;
-            s.SteerOutput          = steerOutput;
-            s.AutoCenterActive     = autoCenterActive ? (byte)1 : (byte)0;
-            s.ControlMode          = controlMode;
-            s.ThrottlePressed      = throttlePressed ? (byte)1 : (byte)0;
-            s.ThrottleTouchX       = throttleTouchX;
-            s.ThrottleTouchY       = throttleTouchY;
-            s.BrakePressed         = brakePressed ? (byte)1 : (byte)0;
-            s.BrakeTouchX          = brakeTouchX;
-            s.BrakeTouchY          = brakeTouchY;
-            s.RawThrottle          = rawThrottle;
-            s.RawBrake             = rawBrake;
-            s.InvertTilt           = invertTilt ? (byte)1 : (byte)0;
-            s.MaxTiltDeg           = maxTiltDeg;
-            s.DeadzoneDeg          = deadzoneDeg;
-            s.SteerExpo            = steerExpo;
-            s.InputSettingsVersion = inputSettingsVersion;
+            s.Kind                   = DiagnosticRecordKind.Input;
+            s.Timestamp              = timestamp;
+            s.Dt                     = dt;
+            s.RawAccX                = rawAccX;
+            s.RawAccY                = rawAccY;
+            s.RawAccZ                = rawAccZ;
+            s.FilteredGravX          = filteredGravX;
+            s.FilteredGravY          = filteredGravY;
+            s.FilteredGravZ          = filteredGravZ;
+            s.RawBankDeg             = rawBankDeg;
+            s.RollDeg                = rollDeg;
+            s.OffsetDeg              = offsetDeg;
+            s.RelTiltDeg             = relTiltDeg;
+            s.SteerTarget            = steerTarget;
+            s.SteerOutput            = steerOutput;
+            s.AutoCenterActive       = autoCenterActive ? (byte)1 : (byte)0;
+            s.ControlMode            = controlMode;
+            s.ThrottlePressed        = throttlePressed ? (byte)1 : (byte)0;
+            s.ThrottleTouchX         = throttleTouchX;
+            s.ThrottleTouchY         = throttleTouchY;
+            s.BrakePressed           = brakePressed ? (byte)1 : (byte)0;
+            s.BrakeTouchX            = brakeTouchX;
+            s.BrakeTouchY            = brakeTouchY;
+            s.RawThrottle            = rawThrottle;
+            s.RawBrake               = rawBrake;
+            s.InvertTilt             = invertTilt ? (byte)1 : (byte)0;
+            s.MaxTiltDeg             = maxTiltDeg;
+            s.DeadzoneDeg            = deadzoneDeg;
+            s.SteerExpo              = steerExpo;
+            s.InputSettingsVersion   = inputSettingsVersion;
+            s.ScreenOrientationCode  = screenOrientationCode;
+            s.DeviceOrientationCode  = deviceOrientationCode;
+            s.CompensateScreenOrient = compensateForScreenOrientation ? (byte)1 : (byte)0;
+            s.DirCalibSign           = dirCalibSign;
+            s.DirCalibAngleDeg       = dirCalibAngleDeg;
+            s.DirCalibResultCode     = dirCalibResultCode;
 
             Push(ref s);
         }
@@ -365,13 +428,20 @@ namespace F1Sim.Simulation
               .Append(",invertTilt=").Append(ip.InvertTilt ? "true" : "false")
               .Append(",controlMode=").Append(string.IsNullOrEmpty(ip.ControlMode) ? "Tilt" : ip.ControlMode)
               .Append(",inputSettingsVersion=").Append(ip.InputSettingsVersion.ToString(inv))
+              .Append(",screenOrientation=").Append(string.IsNullOrEmpty(ip.ScreenOrientationStr) ? "Unknown" : ip.ScreenOrientationStr.Replace(',', '_'))
+              .Append(",deviceOrientation=").Append(string.IsNullOrEmpty(ip.DeviceOrientationStr) ? "Unknown" : ip.DeviceOrientationStr.Replace(',', '_'))
+              .Append(",compensateScreenOrient=").Append(ip.CompensateForScreenOrientation ? "true" : "false")
+              .Append(",dirCalibSign=").Append(ip.DirCalibSign.ToString(inv))
+              .Append(",dirCalibAngleDeg=").Append(ip.DirCalibAngleDeg.ToString("F2", inv))
+              .Append(",dirCalibResult=").Append(string.IsNullOrEmpty(ip.DirCalibResult) ? "NONE" : ip.DirCalibResult.Replace(',', '_'))
               .AppendLine();
 
-            // 63 columns total (4 common + 27 input + 31 physics + 1 mark)
+            // 69 columns total (4 common + 33 input + 31 physics + 1 mark)
             sb.AppendLine(
                 "RecordType,Sequence,Timestamp_s,Dt_s," +
                 "RawAccX,RawAccY,RawAccZ,FilteredGravX,FilteredGravY,FilteredGravZ,RawBankDeg,RollDeg,OffsetDeg,RelTiltDeg,SteerTarget,SteerOutput,AutoCenterActive,ControlMode," +
                 "ThrottlePressed,ThrottleTouchX,ThrottleTouchY,BrakePressed,BrakeTouchX,BrakeTouchY,RawThrottle,RawBrake,InvertTilt,MaxTiltDeg,DeadzoneDeg,SteerExpo,InputSettingsVersion," +
+                "ScreenOrientation,DeviceOrientation,CompensateScreenOrient,DirCalibSign,DirCalibAngleDeg,DirCalibResult," +
                 "DriverSteerDeg,SteerFLDeg,SteerFRDeg,DeltaAssistDeg,MechLimitDeg,Vx_mps,Vy_mps,YawRate_radps,BetaDeg,LatG,SpinYawDampActive," +
                 "SlipFLDeg,SlipFRDeg,SlipRLDeg,SlipRRDeg,FyFL_N,FyFR_N,FyRL_N,FyRR_N,FzFL_N,FzFR_N,FzRL_N,FzRR_N," +
                 "GroundHeightFL_m,GroundHeightFR_m,GroundHeightRL_m,GroundHeightRR_m,ChassisRollDeg," +
@@ -435,15 +505,21 @@ namespace F1Sim.Simulation
                       .Append(s.MaxTiltDeg.ToString("F2", inv)).Append(',')
                       .Append(s.DeadzoneDeg.ToString("F2", inv)).Append(',')
                       .Append(s.SteerExpo.ToString("F3", inv)).Append(',')
-                      .Append(s.InputSettingsVersion.ToString(inv));
+                      .Append(s.InputSettingsVersion.ToString(inv)).Append(',')
+                      .Append(OrientationTelemetryCodec.DecodeOrientation(s.ScreenOrientationCode)).Append(',')
+                      .Append(OrientationTelemetryCodec.DecodeOrientation(s.DeviceOrientationCode)).Append(',')
+                      .Append(s.CompensateScreenOrient.ToString(inv)).Append(',')
+                      .Append(s.DirCalibSign.ToString(inv)).Append(',')
+                      .Append(s.DirCalibAngleDeg.ToString("F2", inv)).Append(',')
+                      .Append(OrientationTelemetryCodec.DecodeDirResult(s.DirCalibResultCode));
 
                     // 31 empty physics columns + 1 empty MarkLabel
                     sb.Append(",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,");
                 }
                 else if (s.Kind == DiagnosticRecordKind.Physics)
                 {
-                    // 27 empty input columns
-                    sb.Append(",,,,,,,,,,,,,,,,,,,,,,,,,,,")
+                    // 33 empty input columns
+                    sb.Append(",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,")
                       .Append(s.DriverSteerDeg.ToString("F4", inv)).Append(',')
                       .Append(s.SteerFLDeg.ToString("F4", inv)).Append(',')
                       .Append(s.SteerFRDeg.ToString("F4", inv)).Append(',')
@@ -478,8 +554,8 @@ namespace F1Sim.Simulation
                 }
                 else // MARK
                 {
-                    // 27 input + 31 physics = 58 empty columns, then MarkLabel
-                    sb.Append(",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,USER_MARK");
+                    // 33 input + 31 physics = 64 empty columns, then MarkLabel
+                    sb.Append(",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,USER_MARK");
                 }
                 sb.AppendLine();
             }

@@ -129,6 +129,7 @@ GameObject:
   m_Component:
   - component: {fileID: 35299362}
   - component: {fileID: 35299361}
+  - component: {fileID: 35299363}
   m_Layer: 0
   m_Name: Directional Light
   m_TagString: Untagged
@@ -216,6 +217,35 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &35299363
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 35299360}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 474bcb49853aa07438625e644c072ee6, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Runtime::UnityEngine.Rendering.Universal.UniversalAdditionalLightData
+  m_UsePipelineSettings: 1
+  m_AdditionalLightsShadowResolutionTier: 2
+  m_CustomShadowLayers: 0
+  m_LightCookieSize: {x: 1, y: 1}
+  m_LightCookieOffset: {x: 0, y: 0}
+  m_SoftShadowQuality: 0
+  m_RenderingLayersMask:
+    serializedVersion: 0
+    m_Bits: 1
+  m_ShadowRenderingLayersMask:
+    serializedVersion: 0
+    m_Bits: 1
+  m_Version: 4
+  m_LightLayerMask: 1
+  m_ShadowLayerMask: 1
+  m_RenderingLayers: 1
+  m_ShadowRenderingLayers: 1
 --- !u!1001 &96150516
 PrefabInstance:
   m_ObjectHideFlags: 0
@@ -335,6 +365,20 @@ MonoBehaviour:
     frontWeightFrac: 0.455
     cgHeight: 0.28
     yawInertia: 2800
+    pitchInertia: 2600
+    rollInertia: 220
+    springRateFront: 180000
+    springRateRear: 155000
+    damperBumpFront: 4500
+    damperReboundFront: 8000
+    damperBumpRear: 4200
+    damperReboundRear: 7600
+    suspMaxCompression: 0.045
+    suspMaxDroop: 0.035
+    suspBumpStopStart: 0.032
+    suspBumpStopStiff: 40000000
+    arbStiffnessFront: 45000
+    arbStiffnessRear: 35000
     maxSteerAngle: 0.15
     steerFalloffSpeed: 30
     trackWidthF: 1.6
@@ -342,12 +386,17 @@ MonoBehaviour:
     rollStiffnessFront: 0.55
     ackermannFrac: 0.5
     minWheelLoad: 150
+    enableABS: 1
+    enableAutoReverse: 1
+    speedSteerRefSpeed: 45
+    minSteerScale: 0.35
     steerLimitScale: 1.65
     decelTurnGain: 0.35
     accelTurnReduction: 0.38
     steerRateMax: 2.8
     steerRateMin: 1.4
     steerRateSpeed: 80
+    enableStabilityAssist: 1
     stabilityAssist: 0.65
     kBeta: 0.55
     kYaw: 0.035
@@ -411,6 +460,7 @@ MonoBehaviour:
     pacBx: 12
     pacCx: 1.65
     pacEx: 0.9
+  isPitLimiterActive: 0
   brakeBiasStep: 0.01
   asphaltGrip: 1
   kerbGrip: 0.92
@@ -455,7 +505,7 @@ MonoBehaviour:
   Steer: 0
   Throttle: 0
   Brake: 0
-  inputParamsVersion: 19
+  inputParamsVersion: 20
   controlMode: 0
   useTilt: 1
   maxTiltDeg: 40
@@ -464,7 +514,7 @@ MonoBehaviour:
   tiltFilter: 45
   minPlaneG: 0.08
   steerExpo: 1.5
-  invertTilt: 0
+  invertTilt: 1
   calibrationDelay: 3
   sensitivitySlider: 5
   useSpeedSensitiveLock: 0
@@ -482,6 +532,30 @@ MonoBehaviour:
   brakeHeightRatio: 0.3
   pedalOpacity: 0.22
   pedalActiveOpacity: 0.55
+  pitLimiterZone:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 0
+    height: 0
+  drsZone:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 0
+    height: 0
+  pitLimiterGuiRect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 0
+    height: 0
+  drsGuiRect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 0
+    height: 0
 --- !u!1001 &1292795588
 PrefabInstance:
   m_ObjectHideFlags: 0
@@ -588,7 +662,14 @@ MonoBehaviour:
   wheelFR: {fileID: 96150520}
   wheelRL: {fileID: 96150519}
   wheelRR: {fileID: 96150518}
+  body: {fileID: 0}
   controller: {fileID: 1012662578}
+  rearWingFlap: {fileID: 0}
+  frontWingFlap: {fileID: 0}
+  useMacarenaWing: 1
+  drsRearFlapAngle: 180
+  drsFrontFlapAngle: 14
+  drsTransitionSpeed: 16
 --- !u!1 &2073820345
 GameObject:
   m_ObjectHideFlags: 0
@@ -625,11 +706,13 @@ MonoBehaviour:
   currentMode: 0
   showOnScreenToggle: 1
   offset: {x: 0, y: 1.8, z: -5.5}
+  reverseOffset: {x: 0, y: 1.8, z: 5.5}
   posLag: 18
   rotLag: 10
   fovBase: 58
   fovMax: 65
   maxSpeedPullback: 1
+  reverseTransitionSpeed: 4
   bonnetOffset: {x: 0, y: 0.62, z: 1.15}
   bonnetLookHeight: 0.45
   bonnetLookDistance: 30

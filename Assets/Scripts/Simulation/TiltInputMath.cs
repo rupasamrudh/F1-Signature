@@ -1,16 +1,25 @@
 // TiltInputMath.cs — Pure C#, no UnityEngine.
-// Shared 3-axis bank angle, sensitivity curve, versioned input settings, hold-to-toggle gate, and filter math.
+// Shared 3-axis bank angle, sensitivity curve, versioned input settings, guided direction calibration, hold guard, and filter math.
 using System;
 using System.Globalization;
 
 namespace F1Sim.Simulation
 {
+    public enum TiltDirectionCalibrationStage
+    {
+        Idle          = 0,
+        HoldLevel     = 1,
+        TiltRightDown = 2,
+        Confirmed     = 3,
+        TimedOut      = 4
+    }
+
     public static class TiltInputMath
     {
         public const float Rad2Deg = 180f / MathF.PI;
 
-        // Versioned mobile input defaults (Requirement 1-3, bumped from v18 -> v19 to clear stale persisted sliders)
-        public const int   CurrentInputSettingsVersion = 19;
+        // Versioned mobile input defaults (bumped to v20 for guided direction calibration fields)
+        public const int   CurrentInputSettingsVersion = 20;
         public const float DefaultSensitivitySlider    = 5.0f;  // Midpoint of [0, 10] -> 40.0 deg full lock
         public const float DefaultMaxTiltDeg           = 40.0f; // Physical bank angle (deg) for full lock
         public const float MinMaxTiltDeg               = 25.0f; // Slider = 10 (More steering / sharpest)
@@ -94,19 +103,25 @@ namespace F1Sim.Simulation
         public float SteerExpo;
         public bool  InvertTilt;
         public bool  ShowZones;
+        public bool  DirectionCalibrated;
+        public int   DirectionCalibSign;     // +1, -1, or 0
+        public float DirectionCalibAngleDeg; // Signed bank delta (deg) recorded during calibration
 
         public static TiltInputSettings CreateDefaults()
         {
             return new TiltInputSettings
             {
-                InputSettingsVersion = TiltInputMath.CurrentInputSettingsVersion,
-                ControlMode          = 0,
-                SensitivitySlider    = TiltInputMath.DefaultSensitivitySlider,
-                MaxTiltDeg           = TiltInputMath.SliderToMaxTiltDeg(TiltInputMath.DefaultSensitivitySlider),
-                DeadzoneDeg          = TiltInputMath.DefaultDeadzoneDeg,
-                SteerExpo            = TiltInputMath.DefaultSteerExpo,
-                InvertTilt           = false,
-                ShowZones            = true
+                InputSettingsVersion   = TiltInputMath.CurrentInputSettingsVersion,
+                ControlMode            = 0,
+                SensitivitySlider      = TiltInputMath.DefaultSensitivitySlider,
+                MaxTiltDeg             = TiltInputMath.SliderToMaxTiltDeg(TiltInputMath.DefaultSensitivitySlider),
+                DeadzoneDeg            = TiltInputMath.DefaultDeadzoneDeg,
+                SteerExpo              = TiltInputMath.DefaultSteerExpo,
+                InvertTilt             = false,
+                ShowZones              = true,
+                DirectionCalibrated    = false,
+                DirectionCalibSign     = 0,
+                DirectionCalibAngleDeg = 0f
             };
         }
 
@@ -121,7 +136,10 @@ namespace F1Sim.Simulation
                 ";dz=", DeadzoneDeg.ToString("F2", inv),
                 ";expo=", SteerExpo.ToString("F3", inv),
                 ";inv=", InvertTilt ? "1" : "0",
-                ";zones=", ShowZones ? "1" : "0");
+                ";zones=", ShowZones ? "1" : "0",
+                ";dirCal=", DirectionCalibrated ? "1" : "0",
+                ";dirSign=", DirectionCalibSign.ToString(inv),
+                ";dirAng=", DirectionCalibAngleDeg.ToString("F2", inv));
         }
 
         /// <summary>
@@ -144,6 +162,9 @@ namespace F1Sim.Simulation
             float expo = TiltInputMath.DefaultSteerExpo;
             bool invert = false;
             bool zones = true;
+            bool dirCal = false;
+            int dirSign = 0;
+            float dirAng = 0f;
 
             bool hasVer = false, hasSens = false;
             var inv = CultureInfo.InvariantCulture;
@@ -187,6 +208,18 @@ namespace F1Sim.Simulation
                 {
                     zones = !(v == "0" || string.Equals(v, "false", StringComparison.OrdinalIgnoreCase));
                 }
+                else if (k == "dirCal")
+                {
+                    dirCal = v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase);
+                }
+                else if (k == "dirSign" && int.TryParse(v, NumberStyles.Integer, inv, out int dsi))
+                {
+                    dirSign = Math.Clamp(dsi, -1, 1);
+                }
+                else if (k == "dirAng" && float.TryParse(v, NumberStyles.Float, inv, out float dai) && !float.IsNaN(dai) && !float.IsInfinity(dai))
+                {
+                    dirAng = Math.Clamp(dai, -180f, 180f);
+                }
             }
 
             if (!hasVer || !hasSens || parsedVer != TiltInputMath.CurrentInputSettingsVersion)
@@ -197,15 +230,148 @@ namespace F1Sim.Simulation
 
             return new TiltInputSettings
             {
-                InputSettingsVersion = parsedVer,
-                ControlMode          = mode,
-                SensitivitySlider    = sens,
-                MaxTiltDeg           = TiltInputMath.SliderToMaxTiltDeg(sens),
-                DeadzoneDeg          = dz,
-                SteerExpo            = expo,
-                InvertTilt           = invert,
-                ShowZones            = zones
+                InputSettingsVersion   = parsedVer,
+                ControlMode            = mode,
+                SensitivitySlider      = sens,
+                MaxTiltDeg             = TiltInputMath.SliderToMaxTiltDeg(sens),
+                DeadzoneDeg            = dz,
+                SteerExpo              = expo,
+                InvertTilt             = invert,
+                ShowZones              = zones,
+                DirectionCalibrated    = dirCal,
+                DirectionCalibSign     = dirSign,
+                DirectionCalibAngleDeg = dirAng
             };
+        }
+    }
+
+    /// <summary>
+    /// Two-step guided direction calibrator:
+    ///   Step 1 (HoldLevel): captures neutral bank angle offset after holding valid level reading.
+    ///   Step 2 (TiltRightDown): prompts player to tilt RIGHT side of screen DOWN;
+    ///     when |filteredDelta| >= 15 deg, sets InvertTilt automatically so that tilt produces positive (right) steer.
+    ///     On 8 s timeout without >= 15 deg tilt, preserves previous InvertTilt cleanly.
+    /// </summary>
+    public sealed class TiltDirectionCalibrator
+    {
+        public const float DefaultLevelHoldSeconds      = 1.0f;
+        public const float DefaultDirectionThresholdDeg = 15.0f;
+        public const float DefaultDirectionTimeoutSec   = 8.0f;
+
+        public readonly float LevelHoldSeconds;
+        public readonly float DirectionThresholdDeg;
+        public readonly float DirectionTimeoutSeconds;
+
+        public TiltDirectionCalibrationStage Stage { get; private set; } = TiltDirectionCalibrationStage.Idle;
+        public float StageElapsedSeconds { get; private set; }
+        public float NeutralOffsetDeg    { get; private set; }
+        public float CurrentDeltaDeg     { get; private set; } // Un-inverted -DeltaAngle(neutral, roll)
+        public bool  PreviousInvertTilt  { get; private set; }
+        public bool  ResultInvertTilt    { get; private set; }
+        public int   ResultSign          { get; private set; } // +1, -1, or 0
+        public float ResultAngleDeg      { get; private set; }
+        public string ResultCode         { get; private set; } = "NONE";
+
+        public bool  IsActive             => Stage == TiltDirectionCalibrationStage.HoldLevel || Stage == TiltDirectionCalibrationStage.TiltRightDown;
+        public float Step1Progress        => LevelHoldSeconds > 1e-4f ? Math.Clamp(StageElapsedSeconds / LevelHoldSeconds, 0f, 1f) : 1f;
+        public float Step2TimeoutProgress => DirectionTimeoutSeconds > 1e-4f ? Math.Clamp(StageElapsedSeconds / DirectionTimeoutSeconds, 0f, 1f) : 1f;
+        public float Step2TiltProgress    => DirectionThresholdDeg > 1e-4f ? Math.Clamp(MathF.Abs(CurrentDeltaDeg) / DirectionThresholdDeg, 0f, 1f) : 1f;
+
+        public TiltDirectionCalibrator(
+            float levelHoldSeconds = DefaultLevelHoldSeconds,
+            float directionThresholdDeg = DefaultDirectionThresholdDeg,
+            float directionTimeoutSeconds = DefaultDirectionTimeoutSec)
+        {
+            LevelHoldSeconds        = Math.Max(0.05f, levelHoldSeconds);
+            DirectionThresholdDeg   = Math.Max(1.0f, directionThresholdDeg);
+            DirectionTimeoutSeconds = Math.Max(0.5f, directionTimeoutSeconds);
+        }
+
+        public void Start(bool previousInvertTilt)
+        {
+            PreviousInvertTilt  = previousInvertTilt;
+            ResultInvertTilt    = previousInvertTilt;
+            Stage               = TiltDirectionCalibrationStage.HoldLevel;
+            StageElapsedSeconds = 0f;
+            NeutralOffsetDeg    = 0f;
+            CurrentDeltaDeg     = 0f;
+            ResultSign          = 0;
+            ResultAngleDeg      = 0f;
+            ResultCode          = "IN_PROGRESS";
+        }
+
+        public void BeginDirectionStep(float neutralOffsetDeg, bool previousInvertTilt)
+        {
+            PreviousInvertTilt  = previousInvertTilt;
+            ResultInvertTilt    = previousInvertTilt;
+            NeutralOffsetDeg    = neutralOffsetDeg;
+            Stage               = TiltDirectionCalibrationStage.TiltRightDown;
+            StageElapsedSeconds = 0f;
+            CurrentDeltaDeg     = 0f;
+            ResultSign          = 0;
+            ResultAngleDeg      = 0f;
+            ResultCode          = "IN_PROGRESS";
+        }
+
+        /// <summary>
+        /// Advances calibration state by dt. Returns true ONLY on the frame Step 2 finishes (Confirmed or TimedOut).
+        /// </summary>
+        public bool Step(bool isTiltValid, float filteredRollDeg, float dt)
+        {
+            float safeDt = dt > 0f ? dt : 0f;
+
+            if (Stage == TiltDirectionCalibrationStage.HoldLevel)
+            {
+                if (!isTiltValid)
+                {
+                    StageElapsedSeconds = 0f;
+                    return false;
+                }
+
+                StageElapsedSeconds += safeDt;
+                if (StageElapsedSeconds >= LevelHoldSeconds)
+                {
+                    NeutralOffsetDeg    = filteredRollDeg;
+                    Stage               = TiltDirectionCalibrationStage.TiltRightDown;
+                    StageElapsedSeconds = 0f;
+                    CurrentDeltaDeg     = 0f;
+                }
+                return false;
+            }
+
+            if (Stage == TiltDirectionCalibrationStage.TiltRightDown)
+            {
+                StageElapsedSeconds += safeDt;
+                float rawDelta = isTiltValid ? -TiltInputMath.DeltaAngleDeg(NeutralOffsetDeg, filteredRollDeg) : 0f;
+                CurrentDeltaDeg = rawDelta;
+
+                if (isTiltValid && MathF.Abs(rawDelta) >= DirectionThresholdDeg)
+                {
+                    ResultSign       = rawDelta >= 0f ? 1 : -1;
+                    ResultAngleDeg   = rawDelta;
+                    ResultInvertTilt = rawDelta < 0f; // Ensures right-down tilt maps to positive (right) steer
+                    ResultCode       = ResultInvertTilt ? "AUTO_INVERTED" : "AUTO_NORMAL";
+                    Stage            = TiltDirectionCalibrationStage.Confirmed;
+                    return true;
+                }
+
+                if (StageElapsedSeconds >= DirectionTimeoutSeconds)
+                {
+                    ResultInvertTilt = PreviousInvertTilt;
+                    ResultSign       = 0;
+                    ResultAngleDeg   = 0f;
+                    ResultCode       = "TIMEOUT_KEPT";
+                    Stage            = TiltDirectionCalibrationStage.TimedOut;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public void Cancel()
+        {
+            Stage = TiltDirectionCalibrationStage.Idle;
         }
     }
 

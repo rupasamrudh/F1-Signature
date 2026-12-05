@@ -100,21 +100,27 @@ public class CarInput : MonoBehaviour
     {
         return new F1Sim.Simulation.InputParamsSnapshot
         {
-            MaxTiltDeg             = maxTiltDeg,
-            DeadzoneDeg            = deadzoneDeg,
-            SteerExpo              = steerExpo,
-            UseSpeedSensitiveLock  = useSpeedSensitiveLock,
-            SpeedLockMinMultiplier = speedLockMinMultiplier,
-            SpeedLockMaxKmh        = speedLockMaxKmh,
-            TiltFilter             = tiltFilter,
-            SteerSmoothing         = steerSmoothing,
-            AutoCenter             = autoCenter,
-            AutoCenterRate         = autoCenterRate,
-            AutoCenterWindowDeg    = autoCenterWindowDeg,
-            SensitivitySlider      = sensitivitySlider,
-            InvertTilt             = invertTilt,
-            ControlMode            = controlMode == ControlMode.Tilt ? "Tilt" : "Touch",
-            InputSettingsVersion   = CURRENT_INPUT_VERSION
+            MaxTiltDeg                    = maxTiltDeg,
+            DeadzoneDeg                   = deadzoneDeg,
+            SteerExpo                     = steerExpo,
+            UseSpeedSensitiveLock         = useSpeedSensitiveLock,
+            SpeedLockMinMultiplier        = speedLockMinMultiplier,
+            SpeedLockMaxKmh               = speedLockMaxKmh,
+            TiltFilter                    = tiltFilter,
+            SteerSmoothing                = steerSmoothing,
+            AutoCenter                    = autoCenter,
+            AutoCenterRate                = autoCenterRate,
+            AutoCenterWindowDeg           = autoCenterWindowDeg,
+            SensitivitySlider             = sensitivitySlider,
+            InvertTilt                    = invertTilt,
+            ControlMode                   = controlMode == ControlMode.Tilt ? "Tilt" : "Touch",
+            InputSettingsVersion          = CURRENT_INPUT_VERSION,
+            ScreenOrientationStr          = GetSafeScreenOrientationStr(),
+            DeviceOrientationStr          = GetSafeDeviceOrientationStr(gravXYZ),
+            CompensateForScreenOrientation = GetCompensateForScreenOrientation(),
+            DirCalibSign                  = _dirCalibSign,
+            DirCalibAngleDeg              = _dirCalibAngleDeg,
+            DirCalibResult                = F1Sim.Simulation.OrientationTelemetryCodec.DecodeDirResult(_dirCalibResultCode)
         };
     }
 
@@ -128,11 +134,20 @@ public class CarInput : MonoBehaviour
     private Rect rectZones;
     private Rect rectResetInput;
     private float _calibFeedbackTimer = 0f;
+    private float _calibConfirmTimer = 0f;
+    private float _calibTimeoutTimer = 0f;
+    private string _calibTimeoutText = "";
     private float _settingsNoticeTimer = 0f;
     private string _settingsNoticeText = "";
     private int _lastButtonActionFrame = -1;
+    private bool _directionCalibrated = false;
+    private int  _dirCalibSign = 0;
+    private float _dirCalibAngleDeg = 0f;
+    private byte _dirCalibResultCode = F1Sim.Simulation.OrientationTelemetryCodec.DirResultNone;
     readonly F1Sim.Simulation.HoldToToggleButton _invertHoldGuard =
         new F1Sim.Simulation.HoldToToggleButton(F1Sim.Simulation.TiltInputMath.InvertHoldDurationSeconds);
+    readonly F1Sim.Simulation.TiltDirectionCalibrator _dirCalibrator =
+        new F1Sim.Simulation.TiltDirectionCalibrator();
 
     // Driving Controls: Pit Limiter & DRS Buttons
     public Rect pitLimiterZone;
@@ -191,16 +206,24 @@ public class CarInput : MonoBehaviour
         }
         else
         {
-            controlMode       = loaded.ControlMode == 1 ? ControlMode.Touch : ControlMode.Tilt;
-            useTilt           = (controlMode == ControlMode.Tilt);
-            sensitivitySlider = loaded.SensitivitySlider;
+            controlMode         = loaded.ControlMode == 1 ? ControlMode.Touch : ControlMode.Tilt;
+            useTilt             = (controlMode == ControlMode.Tilt);
+            sensitivitySlider   = loaded.SensitivitySlider;
             UpdateMaxTiltFromSlider();
-            deadzoneDeg       = loaded.DeadzoneDeg;
-            steerExpo         = loaded.SteerExpo;
-            invertTilt        = loaded.InvertTilt;
-            showZones         = loaded.ShowZones;
-            steerSmoothing    = 120.0f;
-            tiltFilter        = 45.0f;
+            deadzoneDeg         = loaded.DeadzoneDeg;
+            steerExpo           = loaded.SteerExpo;
+            invertTilt          = loaded.InvertTilt;
+            showZones           = loaded.ShowZones;
+            _directionCalibrated = loaded.DirectionCalibrated;
+            _dirCalibSign       = loaded.DirectionCalibSign;
+            _dirCalibAngleDeg   = loaded.DirectionCalibAngleDeg;
+            _dirCalibResultCode = !_directionCalibrated
+                ? F1Sim.Simulation.OrientationTelemetryCodec.DirResultNone
+                : (_dirCalibSign == 0
+                    ? F1Sim.Simulation.OrientationTelemetryCodec.DirResultTimeoutKept
+                    : (invertTilt ? F1Sim.Simulation.OrientationTelemetryCodec.DirResultAutoInverted : F1Sim.Simulation.OrientationTelemetryCodec.DirResultAutoNormal));
+            steerSmoothing      = 120.0f;
+            tiltFilter          = 45.0f;
         }
     }
 
@@ -208,14 +231,17 @@ public class CarInput : MonoBehaviour
     {
         var s = new F1Sim.Simulation.TiltInputSettings
         {
-            InputSettingsVersion = CURRENT_INPUT_VERSION,
-            ControlMode          = controlMode == ControlMode.Touch ? 1 : 0,
-            SensitivitySlider    = sensitivitySlider,
-            MaxTiltDeg           = maxTiltDeg,
-            DeadzoneDeg          = deadzoneDeg,
-            SteerExpo            = steerExpo,
-            InvertTilt           = invertTilt,
-            ShowZones            = showZones
+            InputSettingsVersion   = CURRENT_INPUT_VERSION,
+            ControlMode            = controlMode == ControlMode.Touch ? 1 : 0,
+            SensitivitySlider      = sensitivitySlider,
+            MaxTiltDeg             = maxTiltDeg,
+            DeadzoneDeg            = deadzoneDeg,
+            SteerExpo              = steerExpo,
+            InvertTilt             = invertTilt,
+            ShowZones              = showZones,
+            DirectionCalibrated    = _directionCalibrated,
+            DirectionCalibSign     = _dirCalibSign,
+            DirectionCalibAngleDeg = _dirCalibAngleDeg
         };
 
         PlayerPrefs.SetInt(KeyInputSettingsVersion, CURRENT_INPUT_VERSION);
@@ -238,6 +264,12 @@ public class CarInput : MonoBehaviour
         steerExpo              = defaults.SteerExpo;
         invertTilt             = defaults.InvertTilt;
         showZones              = defaults.ShowZones;
+        _directionCalibrated   = false;
+        _dirCalibSign          = 0;
+        _dirCalibAngleDeg      = 0f;
+        _dirCalibResultCode    = F1Sim.Simulation.OrientationTelemetryCodec.DirResultNone;
+        _calibConfirmTimer     = 0f;
+        _calibTimeoutTimer     = 0f;
         steerSmoothing         = 120.0f;
         tiltFilter             = 45.0f;
         useSpeedSensitiveLock  = false;
@@ -258,7 +290,7 @@ public class CarInput : MonoBehaviour
         if (showNotice)
         {
             _settingsNoticeText  = string.IsNullOrEmpty(notice)
-                ? "Input settings reset to defaults (40° lock, dz 2.5°, expo 1.5)"
+                ? "Input settings reset to defaults (40° lock, dz 2.5°, expo 1.5, Inv OFF)"
                 : notice;
             _settingsNoticeTimer = 4.5f;
         }
@@ -293,6 +325,22 @@ public class CarInput : MonoBehaviour
         {
             drivingHud = gameObject.AddComponent<MobileDrivingHUD>();
         }
+
+        // First launch in Tilt mode runs the guided 2-step calibration (Hold level -> Tilt RIGHT down)
+        if (!_directionCalibrated && controlMode == ControlMode.Tilt && Accelerometer.current != null)
+        {
+            StartGuidedCalibration();
+        }
+    }
+
+    public void StartGuidedCalibration()
+    {
+        calibrated = false;
+        autoCenterTimer = 0f;
+        steerTarget = 0f;
+        _calibConfirmTimer = 0f;
+        _calibTimeoutTimer = 0f;
+        _dirCalibrator.Start(invertTilt);
     }
 
     public void Calibrate()
@@ -310,6 +358,10 @@ public class CarInput : MonoBehaviour
         controlMode = (controlMode == ControlMode.Tilt) ? ControlMode.Touch : ControlMode.Tilt;
         useTilt = (controlMode == ControlMode.Tilt);
         _invertHoldGuard.Reset();
+        if (controlMode == ControlMode.Touch && _dirCalibrator.IsActive)
+            _dirCalibrator.Cancel();
+        else if (controlMode == ControlMode.Tilt && !_directionCalibrated && Accelerometer.current != null)
+            StartGuidedCalibration();
         SaveInputSettings();
     }
 
@@ -317,7 +369,7 @@ public class CarInput : MonoBehaviour
     {
         if (_lastButtonActionFrame == Time.frameCount) return;
         _lastButtonActionFrame = Time.frameCount;
-        Calibrate();
+        StartGuidedCalibration();
     }
 
     public void OnSensMinusPressed()
@@ -352,7 +404,8 @@ public class CarInput : MonoBehaviour
     {
         if (_lastButtonActionFrame == Time.frameCount) return;
         _lastButtonActionFrame = Time.frameCount;
-        ResetInputSettingsToDefaults(showNotice: true, notice: "Input settings reset to defaults (40° lock, dz 2.5°, expo 1.5)");
+        ResetInputSettingsToDefaults(showNotice: true, notice: "Input settings reset to defaults (40° lock, dz 2.5°, expo 1.5, Inv OFF)");
+        if (Accelerometer.current != null) StartGuidedCalibration();
     }
 
     public void ToggleInvertTilt()
@@ -361,9 +414,12 @@ public class CarInput : MonoBehaviour
         _lastButtonActionFrame = Time.frameCount;
 
         invertTilt = !invertTilt;
+        _dirCalibResultCode = F1Sim.Simulation.OrientationTelemetryCodec.DirResultManualOverride;
         SaveInputSettings();
-        _settingsNoticeText  = invertTilt ? "Tilt Steering INVERTED" : "Tilt Steering NORMAL";
-        _settingsNoticeTimer = 2.5f;
+        _settingsNoticeText  = invertTilt
+            ? "Manual override: Tilt Invert ON (tilting opposite direction)"
+            : "Manual override: Tilt Invert OFF (normal direction)";
+        _settingsNoticeTimer = 3.5f;
     }
 
     public void ToggleShowZones()
@@ -417,7 +473,11 @@ public class CarInput : MonoBehaviour
             rectSensPlus   = new Rect(curX, btnY, wPlus, btnH); curX += wPlus + gap;
             rectResetInput = new Rect(curX, btnY, wReset, btnH);
             rectCalibrate  = Rect.zero;
-            rectInvert     = Rect.zero;
+
+            // Keep Inv status visible on the HUD at all times
+            float invW = 124f;
+            float invX = Mathf.Min(sw * 0.5f - 88f - invW, Mathf.Max(sw * 0.5f - 216f, 150f));
+            rectInvert = new Rect(invX, 12f, invW, 38f);
         }
     }
 
@@ -532,6 +592,10 @@ public class CarInput : MonoBehaviour
         float dt = Time.deltaTime;
         if (_calibFeedbackTimer > 0f)
             _calibFeedbackTimer -= dt;
+        if (_calibConfirmTimer > 0f)
+            _calibConfirmTimer -= dt;
+        if (_calibTimeoutTimer > 0f)
+            _calibTimeoutTimer -= dt;
         if (_settingsNoticeTimer > 0f)
             _settingsNoticeTimer -= dt;
 
@@ -603,16 +667,17 @@ public class CarInput : MonoBehaviour
             }
         }
 
-        if (controlMode == ControlMode.Tilt)
+        if (controlMode == ControlMode.Tilt || _invertHoldGuard.IsHolding)
         {
-            if (_invertHoldGuard.UpdateHold(invHeldThisFrame, invHoldPointerId, dt))
+            // Keep Inv hold operational when Tilt mode (reset cleanly if switched out)
+            if (controlMode == ControlMode.Tilt && _invertHoldGuard.UpdateHold(invHeldThisFrame, invHoldPointerId, dt))
             {
                 ToggleInvertTilt();
             }
-        }
-        else if (_invertHoldGuard.IsHolding)
-        {
-            _invertHoldGuard.Reset();
+            else if (controlMode != ControlMode.Tilt)
+            {
+                _invertHoldGuard.Reset();
+            }
         }
 
         // Speed scaling multiplier
@@ -672,10 +737,56 @@ public class CarInput : MonoBehaviour
                 rollDeg = bankDeg;
                 validContinuousTimer += dt;
 
-                // Auto-calibrate only once the reading has been valid continuously for 1 second
-                if (!calibrated && Time.time >= calibrateAt && validContinuousTimer >= 1.0f)
+                // Guided 2-step calibration (Hold level -> Tilt RIGHT side DOWN)
+                if (_dirCalibrator.IsActive && controlMode == ControlMode.Tilt)
                 {
-                    Calibrate();
+                    var prevStage = _dirCalibrator.Stage;
+                    bool dirFinished = _dirCalibrator.Step(true, rollDeg, dt);
+                    if (prevStage == F1Sim.Simulation.TiltDirectionCalibrationStage.HoldLevel &&
+                        _dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.TiltRightDown)
+                    {
+                        offsetDeg = _dirCalibrator.NeutralOffsetDeg;
+                        calibrated = true;
+                    }
+
+                    if (dirFinished)
+                    {
+                        if (_dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.Confirmed)
+                        {
+                            invertTilt = _dirCalibrator.ResultInvertTilt;
+                            _directionCalibrated = true;
+                            _dirCalibSign = _dirCalibrator.ResultSign;
+                            _dirCalibAngleDeg = _dirCalibrator.ResultAngleDeg;
+                            _dirCalibResultCode = invertTilt
+                                ? F1Sim.Simulation.OrientationTelemetryCodec.DirResultAutoInverted
+                                : F1Sim.Simulation.OrientationTelemetryCodec.DirResultAutoNormal;
+                            SaveInputSettings();
+                            _calibConfirmTimer = 3.5f;
+                            _calibFeedbackTimer = 1.5f;
+                            _settingsNoticeText = $"Tilting right now steers right (Invert: {(invertTilt ? "ON" : "OFF")})";
+                            _settingsNoticeTimer = 3.5f;
+                        }
+                        else if (_dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.TimedOut)
+                        {
+                            _directionCalibrated = true;
+                            _dirCalibSign = 0;
+                            _dirCalibAngleDeg = 0f;
+                            _dirCalibResultCode = F1Sim.Simulation.OrientationTelemetryCodec.DirResultTimeoutKept;
+                            SaveInputSettings();
+                            _calibTimeoutText = $"No clear tilt (>=15°) after 8s — kept Inv: {(invertTilt ? "ON" : "OFF")}";
+                            _calibTimeoutTimer = 4.0f;
+                            _settingsNoticeText = _calibTimeoutText;
+                            _settingsNoticeTimer = 4.0f;
+                        }
+                    }
+                }
+                else
+                {
+                    // Standard neutral auto-calibrate fallback if needed
+                    if (!calibrated && Time.time >= calibrateAt && validContinuousTimer >= 1.0f)
+                    {
+                        Calibrate();
+                    }
                 }
 
                 relDeg = calibrated
@@ -683,7 +794,7 @@ public class CarInput : MonoBehaviour
                     : 0f;
 
                 // ── Auto-center: drift offsetDeg toward current roll ──────────
-                if (autoCenter && calibrated)
+                if (autoCenter && calibrated && !_dirCalibrator.IsActive)
                 {
                     bool condSpeed = ctrl != null && ctrl.SpeedKmh > 50f;
                     bool condLatG  = ctrl != null && Mathf.Abs(ctrl.LatG) < 0.25f;
@@ -725,11 +836,16 @@ public class CarInput : MonoBehaviour
                 relDeg = Mathf.MoveTowards(relDeg, 0f, 120f * dt);
             }
 
-            if (controlMode == ControlMode.Tilt && useTilt && calibrated)
+            if (controlMode == ControlMode.Tilt && useTilt && calibrated && !_dirCalibrator.IsActive)
             {
                 steerTarget = F1Sim.Simulation.TiltInputMath.MapBankToSteerTarget(
                     relDeg, deadzoneDeg, maxTiltDeg, steerExpo, speedMult);
             }
+        }
+        else if (_dirCalibrator.IsActive)
+        {
+            // No accelerometer hardware present (e.g. desktop Editor without sensor)
+            _dirCalibrator.Cancel();
         }
 
         // Keyboard fallback (for editor testing)
@@ -784,9 +900,63 @@ public class CarInput : MonoBehaviour
                 maxTiltDeg,
                 deadzoneDeg,
                 steerExpo,
-                CURRENT_INPUT_VERSION);
+                CURRENT_INPUT_VERSION,
+                GetSafeScreenOrientationCode(),
+                GetSafeDeviceOrientationCode(gravXYZ),
+                GetCompensateForScreenOrientation(),
+                (sbyte)_dirCalibSign,
+                _dirCalibAngleDeg,
+                _dirCalibResultCode);
         }
     }
+
+    static byte EncodeScreenOrientation(ScreenOrientation o) => o switch
+    {
+        ScreenOrientation.Portrait           => F1Sim.Simulation.OrientationTelemetryCodec.OrientPortrait,
+        ScreenOrientation.PortraitUpsideDown => F1Sim.Simulation.OrientationTelemetryCodec.OrientPortraitUpsideDown,
+        ScreenOrientation.LandscapeLeft      => F1Sim.Simulation.OrientationTelemetryCodec.OrientLandscapeLeft,
+        ScreenOrientation.LandscapeRight     => F1Sim.Simulation.OrientationTelemetryCodec.OrientLandscapeRight,
+        _                                    => F1Sim.Simulation.OrientationTelemetryCodec.OrientUnknown
+    };
+
+    static byte GetSafeScreenOrientationCode() => EncodeScreenOrientation(Screen.orientation);
+
+    static string GetSafeScreenOrientationStr() => Screen.orientation.ToString();
+
+    static byte GetSafeDeviceOrientationCode(Vector3 acc)
+    {
+        try
+        {
+            return Input.deviceOrientation switch
+            {
+                DeviceOrientation.Portrait           => F1Sim.Simulation.OrientationTelemetryCodec.OrientPortrait,
+                DeviceOrientation.PortraitUpsideDown => F1Sim.Simulation.OrientationTelemetryCodec.OrientPortraitUpsideDown,
+                DeviceOrientation.LandscapeLeft      => F1Sim.Simulation.OrientationTelemetryCodec.OrientLandscapeLeft,
+                DeviceOrientation.LandscapeRight     => F1Sim.Simulation.OrientationTelemetryCodec.OrientLandscapeRight,
+                DeviceOrientation.FaceUp             => F1Sim.Simulation.OrientationTelemetryCodec.OrientFaceUp,
+                DeviceOrientation.FaceDown           => F1Sim.Simulation.OrientationTelemetryCodec.OrientFaceDown,
+                _                                    => F1Sim.Simulation.OrientationTelemetryCodec.OrientUnknown
+            };
+        }
+        catch (System.InvalidOperationException)
+        {
+            if (Mathf.Abs(acc.z) > 0.85f) return acc.z < 0f
+                ? F1Sim.Simulation.OrientationTelemetryCodec.OrientFaceUp
+                : F1Sim.Simulation.OrientationTelemetryCodec.OrientFaceDown;
+            if (Mathf.Abs(acc.y) >= Mathf.Abs(acc.x)) return acc.y < 0f
+                ? F1Sim.Simulation.OrientationTelemetryCodec.OrientPortrait
+                : F1Sim.Simulation.OrientationTelemetryCodec.OrientPortraitUpsideDown;
+            return acc.x < 0f
+                ? F1Sim.Simulation.OrientationTelemetryCodec.OrientLandscapeLeft
+                : F1Sim.Simulation.OrientationTelemetryCodec.OrientLandscapeRight;
+        }
+    }
+
+    static string GetSafeDeviceOrientationStr(Vector3 acc) =>
+        F1Sim.Simulation.OrientationTelemetryCodec.DecodeOrientation(GetSafeDeviceOrientationCode(acc));
+
+    static bool GetCompensateForScreenOrientation() =>
+        InputSystem.settings != null && InputSystem.settings.compensateForScreenOrientation;
 
     void OnGUI()
     {
@@ -888,10 +1058,38 @@ public class CarInput : MonoBehaviour
             }
         }
 
-        // Settings reset / version upgrade notice banner
-        if (_settingsNoticeTimer > 0f && !string.IsNullOrEmpty(_settingsNoticeText))
+        // Always show Inv state on HUD in both Tilt (0.5s hold interactive) and Touch (status readout)
         {
-            Rect noticeRect = new Rect(sw * 0.5f - 230f, 170f, 460f, 28f);
+            bool holdingInv = controlMode == ControlMode.Tilt && _invertHoldGuard.IsHolding;
+            float invProgress = _invertHoldGuard.HoldProgress;
+            string invTitle = invertTilt ? "⚠ INV: ON" : "INV: OFF";
+            string invSub = controlMode == ControlMode.Tilt
+                ? (holdingInv ? $"HOLD {(int)Mathf.Round(invProgress * 100f)}%" : "HOLD 0.5s")
+                : "TILT ONLY";
+            Color invCol = invertTilt ? new Color(1f, 0.55f, 0.15f) : new Color(0.6f, 0.65f, 0.75f);
+            DrawModernButton(rectInvert, invTitle, invCol, invertTilt || holdingInv, invSub);
+            if (holdingInv && _zonePixel != null)
+            {
+                Color prevG = GUI.color;
+                GUI.color = new Color(1f, 0.82f, 0.25f, 0.90f);
+                GUI.DrawTexture(new Rect(rectInvert.x + 3f, rectInvert.yMax - 4f, (rectInvert.width - 6f) * invProgress, 3f), _zonePixel);
+                GUI.color = prevG;
+            }
+            if (invertTilt)
+            {
+                Rect invBanner = new Rect(rectInvert.x, rectInvert.yMax + 4f, rectInvert.width, 20f);
+                DrawModernButton(invBanner, "TILT INVERTED", new Color(1f, 0.45f, 0.15f), true);
+            }
+        }
+
+        // Guided 2-Step Direction Calibration Card + Progress Ring + Confirm Steering Bar
+        DrawGuidedCalibrationOverlay(sw, sh);
+
+        // Settings reset / version upgrade / Inv change notice banner
+        if (_settingsNoticeTimer > 0f && !string.IsNullOrEmpty(_settingsNoticeText) &&
+            !_dirCalibrator.IsActive && _calibConfirmTimer <= 0f && _calibTimeoutTimer <= 0f)
+        {
+            Rect noticeRect = new Rect(sw * 0.5f - 235f, 170f, 470f, 28f);
             DrawModernButton(noticeRect, _settingsNoticeText, new Color(0.25f, 0.85f, 1f), true);
         }
 
@@ -1175,4 +1373,137 @@ public class CarInput : MonoBehaviour
 
     Rect ToGui(Rect z) =>
         new Rect(z.x, Screen.height - z.yMax, z.width, z.height);
+
+    void DrawGuidedCalibrationOverlay(float sw, float sh)
+    {
+        if (!_dirCalibrator.IsActive && _calibConfirmTimer <= 0f && _calibTimeoutTimer <= 0f)
+            return;
+
+        if (_zonePixel == null)
+        {
+            _zonePixel = new Texture2D(1, 1);
+            _zonePixel.SetPixel(0, 0, Color.white);
+            _zonePixel.Apply();
+        }
+
+        float cardW = 460f;
+        float cardH = 104f;
+        Rect card = new Rect(sw * 0.5f - cardW * 0.5f, 176f, cardW, cardH);
+
+        Color cardAccent = _dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.HoldLevel
+            ? new Color(0.35f, 0.85f, 1f)
+            : (_dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.TiltRightDown
+                ? new Color(1f, 0.78f, 0.22f)
+                : (_calibConfirmTimer > 0f ? new Color(0.25f, 1f, 0.45f) : new Color(1f, 0.48f, 0.25f)));
+
+        Color prev = GUI.color;
+        GUI.color = new Color(0.05f, 0.07f, 0.11f, 0.90f);
+        GUI.DrawTexture(card, _zonePixel);
+
+        GUI.color = cardAccent;
+        GUI.DrawTexture(new Rect(card.x, card.y, card.width, 2f), _zonePixel);
+        GUI.DrawTexture(new Rect(card.x, card.yMax - 2f, card.width, 2f), _zonePixel);
+        GUI.DrawTexture(new Rect(card.x, card.y, 2f, card.height), _zonePixel);
+        GUI.DrawTexture(new Rect(card.xMax - 2f, card.y, 2f, card.height), _zonePixel);
+
+        var headStyle = new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleLeft,
+            fontStyle = FontStyle.Bold,
+            fontSize  = 15
+        };
+        headStyle.normal.textColor = Color.white;
+
+        var subStyle = new GUIStyle(GUI.skin.label)
+        {
+            alignment = TextAnchor.MiddleLeft,
+            fontStyle = FontStyle.Normal,
+            fontSize  = 12
+        };
+        subStyle.normal.textColor = new Color(0.82f, 0.88f, 0.96f);
+
+        if (_dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.HoldLevel)
+        {
+            DrawProgressRing(card.x + 48f, card.y + card.height * 0.5f, 26f, _dirCalibrator.Step1Progress,
+                new Color(0.35f, 0.9f, 1f), new Color(1f, 1f, 1f, 0.18f));
+            GUI.color = Color.white;
+            GUI.Label(new Rect(card.x + 92f, card.y + 18f, card.width - 104f, 28f), "Hold the phone level", headStyle);
+            GUI.Label(new Rect(card.x + 92f, card.y + 48f, card.width - 104f, 24f),
+                $"Step 1/2 — Capturing neutral horizon ({Mathf.RoundToInt(_dirCalibrator.Step1Progress * 100f)}%)", subStyle);
+        }
+        else if (_dirCalibrator.Stage == F1Sim.Simulation.TiltDirectionCalibrationStage.TiltRightDown)
+        {
+            // Outer ring shows tilt progress toward 15 deg; label counts down 8 s window
+            DrawProgressRing(card.x + 48f, card.y + card.height * 0.5f, 28f, _dirCalibrator.Step2TiltProgress,
+                new Color(0.25f, 1f, 0.45f), new Color(1f, 0.78f, 0.22f, 0.25f));
+            DrawProgressRing(card.x + 48f, card.y + card.height * 0.5f, 18f, 1f - _dirCalibrator.Step2TimeoutProgress,
+                new Color(1f, 0.78f, 0.22f), new Color(1f, 1f, 1f, 0.12f));
+
+            GUI.color = Color.white;
+            GUI.Label(new Rect(card.x + 92f, card.y + 16f, card.width - 104f, 28f), "Tilt the RIGHT side of the screen DOWN", headStyle);
+            float rem = Mathf.Max(0f, _dirCalibrator.DirectionTimeoutSeconds - _dirCalibrator.StageElapsedSeconds);
+            GUI.Label(new Rect(card.x + 92f, card.y + 46f, card.width - 104f, 24f),
+                $"Step 2/2 — Tilt >= 15° ({Mathf.Abs(_dirCalibrator.CurrentDeltaDeg):0.0}° / 15° | {rem:0.0}s left)", subStyle);
+        }
+        else if (_calibConfirmTimer > 0f)
+        {
+            GUI.color = Color.white;
+            headStyle.alignment = TextAnchor.MiddleCenter;
+            subStyle.alignment  = TextAnchor.MiddleCenter;
+            GUI.Label(new Rect(card.x + 12f, card.y + 10f, card.width - 24f, 26f),
+                "Tilting right now steers right", headStyle);
+            GUI.Label(new Rect(card.x + 12f, card.y + 34f, card.width - 24f, 20f),
+                $"Direction calibrated (sign {(_dirCalibSign >= 0 ? "+" : "")}{_dirCalibSign}, {_dirCalibAngleDeg:+0.0;-0.0}°, Inv: {(invertTilt ? "ON" : "OFF")})", subStyle);
+
+            // Animated steering bar moving RIGHT from center
+            float anim = Mathf.Clamp01(Mathf.PingPong((3.5f - _calibConfirmTimer) * 1.15f, 1f));
+            float liveRight = Mathf.Max(anim, Mathf.Clamp01(Steer));
+            DrawSteerConfirmBar(new Rect(card.x + 80f, card.y + 62f, card.width - 160f, 18f), liveRight);
+        }
+        else if (_calibTimeoutTimer > 0f)
+        {
+            GUI.color = Color.white;
+            headStyle.alignment = TextAnchor.MiddleCenter;
+            subStyle.alignment  = TextAnchor.MiddleCenter;
+            GUI.Label(new Rect(card.x + 12f, card.y + 18f, card.width - 24f, 28f),
+                "No clear tilt detected after 8 s", headStyle);
+            GUI.Label(new Rect(card.x + 12f, card.y + 48f, card.width - 24f, 24f),
+                $"Kept previous direction setting (Invert: {(invertTilt ? "ON" : "OFF")})", subStyle);
+        }
+
+        GUI.color = prev;
+    }
+
+    void DrawProgressRing(float cx, float cy, float radius, float progress, Color activeCol, Color trackCol)
+    {
+        if (_zonePixel == null) return;
+        const int segments = 24;
+        float clamped = Mathf.Clamp01(progress);
+        int litCount = Mathf.RoundToInt(clamped * segments);
+        for (int i = 0; i < segments; i++)
+        {
+            // Start from 12 o'clock and advance clockwise
+            float angle = -Mathf.PI * 0.5f + (i / (float)segments) * Mathf.PI * 2f;
+            float x = cx + Mathf.Cos(angle) * radius;
+            float y = cy + Mathf.Sin(angle) * radius;
+            GUI.color = i < litCount ? activeCol : trackCol;
+            GUI.DrawTexture(new Rect(x - 2.5f, y - 2.5f, 5f, 5f), _zonePixel);
+        }
+    }
+
+    void DrawSteerConfirmBar(Rect r, float rightAmount)
+    {
+        if (_zonePixel == null) return;
+        GUI.color = new Color(0.12f, 0.15f, 0.22f, 0.95f);
+        GUI.DrawTexture(r, _zonePixel);
+
+        float midX = r.x + r.width * 0.5f;
+        float barW = Mathf.Clamp01(rightAmount) * (r.width * 0.5f - 4f);
+        GUI.color = new Color(0.25f, 1f, 0.45f, 0.95f);
+        GUI.DrawTexture(new Rect(midX, r.y + 3f, barW, r.height - 6f), _zonePixel);
+
+        // Center zero tick & RIGHT label
+        GUI.color = Color.white;
+        GUI.DrawTexture(new Rect(midX - 1f, r.y, 2f, r.height), _zonePixel);
+    }
 }

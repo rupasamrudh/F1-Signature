@@ -1,8 +1,8 @@
-timestamp=2026-12-03 14:21:40
-gitHash=0822941
+timestamp=2026-12-05 16:11:59
+gitHash=87e2185
 dirty=true
-sourceFingerprint=e187f019bd14
-buildId=ed6d6fc2
+sourceFingerprint=9e4b64ebad20
+buildId=22986c7a
 unityVersion=6000.6.8f1
 versionCode=1
 scenes=Track_F1Signature
